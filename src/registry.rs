@@ -1522,6 +1522,25 @@ impl Registry {
             .collect()
     }
 
+    /// The `(payload_version, response_version)` of every live contract of `type_name`, sorted.
+    /// Empty when no instance serves the type. Unlike [`Registry::catalog`] it clones no schema,
+    /// so the router can name the live versions in a `NO_HANDLER` answer cheaply.
+    pub fn live_versions(&self, ctx: &ContextId, type_name: &str) -> Vec<(u32, u32)> {
+        check_context(ctx);
+        let inner = self.inner.lock().unwrap();
+        let lowest = ContractKey {
+            type_name: type_name.to_string(),
+            payload_version: 0,
+            response_version: 0,
+        };
+        inner
+            .contracts
+            .range(lowest..)
+            .take_while(|(key, _)| key.type_name == type_name)
+            .map(|(key, _)| (key.payload_version, key.response_version))
+            .collect()
+    }
+
     /// Every live event contract, sorted by type, then payload version. The catalogue API reads
     /// this snapshot; an event with no consumer is stripped.
     pub fn events(&self) -> Vec<EventEntry> {
@@ -2514,6 +2533,40 @@ mod tests {
         };
         types.contracts = contracts;
         r.register_contracts(&D, id, service, &types, Placement::default(), require)
+    }
+
+    #[test]
+    fn live_versions_lists_the_contracts_of_one_type_only() {
+        let r = Registry::new(Duration::from_secs(60));
+        reg_contracts(
+            &r,
+            "a1",
+            "A",
+            &["orders.Place"],
+            vec![contract("orders.Place", 2, 2, "{}", "{}")],
+            true,
+        )
+        .unwrap();
+        reg_contracts(
+            &r,
+            "a2",
+            "A",
+            &["orders.Place"],
+            vec![contract("orders.Place", 1, 1, "{}", "{}")],
+            true,
+        )
+        .unwrap();
+        reg_contracts(
+            &r,
+            "b1",
+            "B",
+            &["orders.PlaceMore"],
+            vec![contract("orders.PlaceMore", 9, 9, "{}", "{}")],
+            true,
+        )
+        .unwrap();
+        assert_eq!(r.live_versions(&D, "orders.Place"), [(1, 1), (2, 2)]);
+        assert!(r.live_versions(&D, "orders.Nope").is_empty());
     }
 
     fn candidate_ids_for(r: &Registry, t: &str, pv: u32, rv: u32) -> Vec<String> {

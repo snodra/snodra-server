@@ -611,6 +611,53 @@ fn no_handler_message(type_name: &str, e: PickError) -> String {
     }
 }
 
+/// The reserved request header naming the payload version a sender speaks.
+pub(crate) const PAYLOAD_VERSION_HEADER: &str = "snodra-schema-version";
+/// The reserved request header naming the response version a sender expects.
+pub(crate) const RESPONSE_VERSION_HEADER: &str = "snodra-response-schema-version";
+
+/// The `(payload_version, response_version)` contract a request addresses, read from its reserved
+/// headers. An absent header reads as 1; `0`, a negative number, a non-number or a value that
+/// overflows `u32` is an invalid request, answered with the returned message. The headers stay in
+/// the request: handlers receive them unchanged.
+pub(crate) fn contract_versions(
+    headers: &HashMap<String, String>,
+) -> Result<(u32, u32), &'static str> {
+    fn read(headers: &HashMap<String, String>, name: &str) -> Option<u32> {
+        match headers.get(name) {
+            None => Some(1),
+            Some(v) => v.parse::<u32>().ok().filter(|n| *n > 0),
+        }
+    }
+    let payload = read(headers, PAYLOAD_VERSION_HEADER)
+        .ok_or("invalid request: snodra-schema-version must be a positive integer")?;
+    let response = read(headers, RESPONSE_VERSION_HEADER)
+        .ok_or("invalid request: snodra-response-schema-version must be a positive integer")?;
+    Ok((payload, response))
+}
+
+fn versions_label((payload, response): (u32, u32)) -> String {
+    format!("payload {payload} response {response}")
+}
+
+/// The answer for a contract no live instance serves: the requested versions and the versions
+/// that are live for the type, never a schema.
+fn unserved_contract_message(
+    type_name: &str,
+    requested: (u32, u32),
+    live: &[(u32, u32)],
+) -> String {
+    let live = live
+        .iter()
+        .map(|v| versions_label(*v))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "no handler for {type_name} {}; live: {live}",
+        versions_label(requested)
+    )
+}
+
 /// A sender's request in `mode` (a label of [`mode_label`]) for a subscription type, which the
 /// hub serves in mode SUBSCRIPTION only.
 fn not_for_subscription_types(type_name: &str, mode: &str) -> String {
@@ -1180,43 +1227,76 @@ impl Router {
             );
             return;
         }
-        if req.mode != RequestMode::Unary as i32 {
-            self.route_mode(ctx, sender, req, req_kind, sender_info, span);
-            return;
-        }
-
-        let (kind, handler) = match self.pick_handler(ctx, sender, &type_name, &req.routing_key) {
-            Ok(picked) => picked,
-            Err(e) => {
-                let message = no_handler_message(&type_name, e);
-                self.record_rejected(
+        let versions = match contract_versions(&req.headers) {
+            Ok(versions) => versions,
+            Err(message) => {
+                self.record_rejected_mode(
                     ctx,
                     sender_service,
                     req_kind,
                     &type_name,
-                    Outcome::NoHandler,
+                    Outcome::InvalidRequest,
+                    mode_label(req.mode),
                 );
-                record_outcome(&span, Outcome::NoHandler);
+                record_outcome(&span, Outcome::InvalidRequest);
                 log_outcome(
                     &id,
                     &type_name,
                     Some(req_kind),
                     sender,
                     None,
-                    Outcome::NoHandler,
+                    Outcome::InvalidRequest,
                     false,
                 );
                 self.send_to(
                     ctx,
                     sender,
-                    error_message(&id, ErrorCode::NoHandler, message),
+                    error_message(&id, ErrorCode::InvalidRequest, message),
                 );
                 return;
             }
         };
+        if req.mode != RequestMode::Unary as i32 {
+            self.route_mode(ctx, sender, req, req_kind, sender_info, span);
+            return;
+        }
+
+        let (kind, handler) =
+            match self.pick_handler(ctx, sender, &type_name, versions, &req.routing_key) {
+                Ok(picked) => picked,
+                Err(e) => {
+                    let message = self.no_handler_text(ctx, &type_name, versions, e);
+                    self.record_rejected(
+                        ctx,
+                        sender_service,
+                        req_kind,
+                        &type_name,
+                        Outcome::NoHandler,
+                    );
+                    record_outcome(&span, Outcome::NoHandler);
+                    log_outcome(
+                        &id,
+                        &type_name,
+                        Some(req_kind),
+                        sender,
+                        None,
+                        Outcome::NoHandler,
+                        false,
+                    );
+                    self.send_to(
+                        ctx,
+                        sender,
+                        error_message(&id, ErrorCode::NoHandler, message),
+                    );
+                    return;
+                }
+            };
         // A subscription type is served in mode SUBSCRIPTION only. The hub's own initial
         // request `<id>#0` is dispatched directly and never passes here.
-        if self.registry.is_subscription_type(ctx, &type_name) {
+        if self
+            .registry
+            .is_subscription_type_for(ctx, &type_name, versions.0, versions.1)
+        {
             self.record_rejected(
                 ctx,
                 sender_service,
@@ -1321,9 +1401,16 @@ impl Router {
         ctx: &ContextId,
         sender: &str,
         type_name: &str,
+        (payload_version, response_version): (u32, u32),
         routing_key: &str,
     ) -> Result<(Kind, InstanceId), PickError> {
-        let (kind, target) = self.registry.pick_target(ctx, type_name, routing_key)?;
+        let (kind, target) = self.registry.pick_target_for(
+            ctx,
+            type_name,
+            payload_version,
+            response_version,
+            routing_key,
+        )?;
         let handler = match target {
             Target::Keyed(id) => id,
             Target::Candidates {
@@ -1341,6 +1428,24 @@ impl Router {
             }
         };
         Ok((kind, handler))
+    }
+
+    /// The `NO_HANDLER` text of a failed pick: a type with live contracts but none at the
+    /// requested versions names both, anything else is [`no_handler_message`].
+    fn no_handler_text(
+        &self,
+        ctx: &ContextId,
+        type_name: &str,
+        versions: (u32, u32),
+        e: PickError,
+    ) -> String {
+        if e == PickError::UnknownType {
+            let live = self.registry.live_versions(ctx, type_name);
+            if !live.is_empty() {
+                return unserved_contract_message(type_name, versions, &live);
+            }
+        }
+        no_handler_message(type_name, e)
     }
 
     /// Routes a request that never left the hub again, because the instance it waited for left
@@ -1370,10 +1475,12 @@ impl Router {
             );
             return;
         }
-        let handler = match self.pick_handler(ctx, &sender, &req.r#type, &req.routing_key) {
+        let versions = contract_versions(&req.headers).unwrap_or((1, 1));
+        let handler = match self.pick_handler(ctx, &sender, &req.r#type, versions, &req.routing_key)
+        {
             Ok((_, handler)) => handler,
             Err(e) => {
-                let message = no_handler_message(&req.r#type, e);
+                let message = self.no_handler_text(ctx, &req.r#type, versions, e);
                 self.fail(&id, ErrorCode::NoHandler, message);
                 return;
             }
@@ -4166,6 +4273,233 @@ mod tests {
         let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
         assert_eq!(msg, "no handler registered for type t.Nope");
         assert_eq!(f.router.in_flight(), 0);
+    }
+
+    struct Contracts {
+        router: Arc<Router>,
+        sender_rx: Rx,
+        rx: HashMap<&'static str, Rx>,
+    }
+
+    /// One `orders.Place` command (and `orders.Find` query) per handler, each handler serving
+    /// the `(payload, response)` versions given; sender s1.
+    fn contracts_fixture(handlers: &[(&'static str, u32, u32)]) -> Contracts {
+        use crate::catalog::ContractKey;
+        use crate::registry::{Placement, RegisteredContract, RegisteredTypes};
+        let config = Config::default();
+        let registry = Arc::new(Registry::new(config.owner_grace));
+        let sessions = Arc::new(Sessions::new());
+        let mut rx = HashMap::new();
+        for (id, payload_version, response_version) in handlers {
+            let contract = |type_name: &str, kind: Kind| RegisteredContract {
+                key: ContractKey {
+                    type_name: type_name.to_string(),
+                    payload_version: *payload_version,
+                    response_version: *response_version,
+                },
+                kind,
+                shared: false,
+                subscription: false,
+                payload_schema: r#"{"type":"object"}"#.to_string(),
+                response_schema: r#"{"type":"object"}"#.to_string(),
+            };
+            let types = RegisteredTypes {
+                command_types: vec!["orders.Place".into()],
+                query_types: vec!["orders.Find".into()],
+                contracts: vec![
+                    contract("orders.Place", Kind::Command),
+                    contract("orders.Find", Kind::Query),
+                ],
+                ..RegisteredTypes::default()
+            };
+            registry
+                .register_contracts(&D, id, "orders", &types, Placement::default(), true)
+                .unwrap();
+            rx.insert(*id, fake(&sessions, id, "orders", 64));
+        }
+        let sender_rx = fake(&sessions, "s1", "web", 16);
+        let router = Router::new(
+            registry,
+            sessions.clone(),
+            Arc::new(config),
+            Metrics::noop(),
+        );
+        for (id, service) in handlers
+            .iter()
+            .map(|(id, _, _)| (*id, "orders"))
+            .chain([("s1", "web")])
+        {
+            let token = sessions.token_of(&D, id).unwrap();
+            let _ = router.open_session(&D, id, token, service, PERMITS);
+        }
+        Contracts {
+            router,
+            sender_rx,
+            rx,
+        }
+    }
+
+    fn versioned(id: &str, type_name: &str, headers: &[(&str, &str)]) -> Request {
+        Request {
+            id: id.into(),
+            kind: RequestKind::Command as i32,
+            r#type: type_name.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Request::default()
+        }
+    }
+
+    const BOTH: [(&str, &str); 2] = [
+        ("snodra-schema-version", "2"),
+        ("snodra-response-schema-version", "2"),
+    ];
+
+    #[test]
+    fn contract_versions_read_the_reserved_headers() {
+        let h = |pairs: &[(&str, &str)]| {
+            contract_versions(
+                &pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+        assert_eq!(h(&[]), Ok((1, 1)));
+        assert_eq!(h(&BOTH), Ok((2, 2)));
+        assert_eq!(h(&[("snodra-schema-version", "3")]), Ok((3, 1)));
+        assert_eq!(h(&[("snodra-response-schema-version", "4")]), Ok((1, 4)));
+        for bad in ["0", "-1", "abc", "", "1.5", "4294967296", " 1"] {
+            assert!(h(&[("snodra-schema-version", bad)]).is_err(), "{bad:?}");
+            assert!(
+                h(&[("snodra-response-schema-version", bad)]).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_reaches_only_the_instance_serving_its_contract() {
+        let mut f = contracts_fixture(&[("old", 1, 1), ("new", 2, 2)]);
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Place", &[]));
+        f.router
+            .route(&D, "s1", versioned("r2", "orders.Place", &BOTH));
+        assert_eq!(forwarded(f.rx.get_mut("old").unwrap()), ["r1"]);
+        assert_eq!(forwarded(f.rx.get_mut("new").unwrap()), ["r2"]);
+        assert!(f.sender_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_first_versions_equal_absent_headers() {
+        let mut f = contracts_fixture(&[("old", 1, 1), ("new", 2, 2)]);
+        let one = [
+            ("snodra-schema-version", "1"),
+            ("snodra-response-schema-version", "1"),
+        ];
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Place", &one));
+        assert_eq!(forwarded(f.rx.get_mut("old").unwrap()), ["r1"]);
+        assert!(forwarded(f.rx.get_mut("new").unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn headers_reach_the_handler_unchanged() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        let req = versioned("r1", "orders.Place", &BOTH);
+        f.router.route(&D, "s1", req.clone());
+        let got = f.rx.get_mut("new").unwrap().try_recv().unwrap().unwrap();
+        assert_eq!(got.message, Some(server_message::Message::Request(req)));
+    }
+
+    #[tokio::test]
+    async fn an_unserved_version_is_no_handler_naming_the_live_contracts() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Place", &[]));
+        let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
+        assert_eq!(
+            msg,
+            "no handler for orders.Place payload 1 response 1; live: payload 2 response 2"
+        );
+        assert_eq!(f.router.in_flight(), 0);
+        assert!(forwarded(f.rx.get_mut("new").unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mixed_pair_is_not_a_contract() {
+        let mut f = contracts_fixture(&[("old", 1, 1), ("new", 2, 2)]);
+        let mixed = [
+            ("snodra-schema-version", "1"),
+            ("snodra-response-schema-version", "2"),
+        ];
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Place", &mixed));
+        let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
+        assert_eq!(
+            msg,
+            "no handler for orders.Place payload 1 response 2; live: payload 1 response 1, payload 2 response 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_type_keeps_its_plain_no_handler_text() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Nope", &BOTH));
+        let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
+        assert_eq!(msg, "no handler registered for type orders.Nope");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_version_header_is_invalid_request() {
+        let mut f = contracts_fixture(&[("old", 1, 1)]);
+        for (n, (name, bad)) in [
+            ("snodra-schema-version", "abc"),
+            ("snodra-schema-version", "0"),
+            ("snodra-schema-version", "-1"),
+            ("snodra-response-schema-version", "abc"),
+            ("snodra-response-schema-version", "0"),
+            ("snodra-response-schema-version", "-1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("r{n}");
+            f.router
+                .route(&D, "s1", versioned(&id, "orders.Place", &[(name, bad)]));
+            let msg = expect_error(&mut f.sender_rx, &id, ErrorCode::InvalidRequest);
+            assert!(msg.contains(name), "{msg}");
+        }
+        assert_eq!(f.router.in_flight(), 0);
+        assert!(forwarded(f.rx.get_mut("old").unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_keyed_command_uses_the_ring_of_its_contract() {
+        let mut f = contracts_fixture(&[("old", 1, 1), ("new-a", 2, 2), ("new-b", 2, 2)]);
+        for i in 0..40 {
+            let mut req = versioned(&format!("r{i}"), "orders.Place", &BOTH);
+            req.routing_key = format!("key-{i}");
+            f.router.route(&D, "s1", req);
+        }
+        assert!(forwarded(f.rx.get_mut("old").unwrap()).is_empty());
+        let a = forwarded(f.rx.get_mut("new-a").unwrap());
+        let b = forwarded(f.rx.get_mut("new-b").unwrap());
+        assert_eq!(a.len() + b.len(), 40);
+        assert!(!a.is_empty() && !b.is_empty(), "both ring members serve");
+        // The same key goes to the same owner again.
+        let mut again = versioned("again", "orders.Place", &BOTH);
+        again.routing_key = "key-0".into();
+        f.router.route(&D, "s1", again);
+        let owner = if a.contains(&"r0".to_string()) {
+            "new-a"
+        } else {
+            "new-b"
+        };
+        assert_eq!(forwarded(f.rx.get_mut(owner).unwrap()), ["again"]);
     }
 
     #[tokio::test]
