@@ -148,6 +148,8 @@ pub struct RegisteredContract {
     pub payload_schema: Arc<str>,
     /// Canonical JSON Schema document of the response.
     pub response_schema: Arc<str>,
+    /// The schemas are checked-in overrides. Informational: stored for display, never compared.
+    pub schema_override: bool,
 }
 
 /// The contract one `Register` declares for an event type it consumes: the event type's payload
@@ -159,6 +161,8 @@ pub struct RegisteredEvent {
     pub key: EventKey,
     /// Canonical JSON Schema document of the payload ([`crate::catalog::canonical_json`] output).
     pub payload_schema: Arc<str>,
+    /// The schema is a checked-in override. Informational: stored for display, never compared.
+    pub schema_override: bool,
 }
 
 /// What the registry decided for a request.
@@ -552,6 +556,7 @@ struct PendingContract {
     subscription: bool,
     payload_schema: Arc<str>,
     response_schema: Arc<str>,
+    schema_override: bool,
 }
 
 /// One live contract `(type, payload version, response version)` and the instances serving it.
@@ -561,6 +566,8 @@ struct ContractEntry {
     subscription: bool,
     payload_schema: Arc<str>,
     response_schema: Arc<str>,
+    /// As the first instance of the live contract declared it.
+    schema_override: bool,
     /// Instance id -> service name. Never empty while the entry is in the map (the last instance
     /// to leave strips it).
     instances: BTreeMap<String, String>,
@@ -587,6 +594,7 @@ impl ContractEntry {
 /// catalogued but never routed.
 struct EventRecord {
     payload_schema: Arc<str>,
+    schema_override: bool,
     /// Instance id -> service name. Never empty while the record is in the map (the last consumer
     /// to leave strips it).
     instances: BTreeMap<String, String>,
@@ -865,6 +873,7 @@ impl Registry {
                 subscription: c.subscription,
                 payload_schema: Arc::clone(&c.payload_schema),
                 response_schema: Arc::clone(&c.response_schema),
+                schema_override: c.schema_override,
             });
         }
         if require_contracts {
@@ -892,6 +901,7 @@ impl Registry {
                         subscription: *is_subscription,
                         payload_schema: Arc::clone(&empty),
                         response_schema: Arc::clone(&empty),
+                        schema_override: false,
                     });
                 }
             }
@@ -911,7 +921,7 @@ impl Registry {
         // Event contracts: consumed events are catalogued but never routed. A version of 0 reads
         // as 1, one contract per event type, and a live event with the same key but different
         // content is refused as a whole.
-        let mut events: Vec<(EventKey, Arc<str>)> = Vec::new();
+        let mut events: Vec<(EventKey, Arc<str>, bool)> = Vec::new();
         let mut seen_events: HashSet<&str> = HashSet::new();
         for e in &types.events {
             let key = EventKey {
@@ -932,7 +942,7 @@ impl Registry {
                     reason: ContractConflictReason::DifferentSchema,
                 });
             }
-            events.push((key, Arc::clone(&e.payload_schema)));
+            events.push((key, Arc::clone(&e.payload_schema), e.schema_override));
         }
 
         let now = Instant::now();
@@ -961,6 +971,7 @@ impl Registry {
             subscription,
             payload_schema,
             response_schema,
+            schema_override,
         } in contracts
         {
             let entry = inner
@@ -972,6 +983,7 @@ impl Registry {
                     subscription,
                     payload_schema,
                     response_schema,
+                    schema_override,
                     instances: BTreeMap::new(),
                     ring: Ring::default(),
                     rr: 0,
@@ -988,12 +1000,13 @@ impl Registry {
             instance_contracts.push(key);
         }
         let mut instance_events: Vec<EventKey> = Vec::new();
-        for (key, payload_schema) in events {
+        for (key, payload_schema, schema_override) in events {
             let entry = inner
                 .events
                 .entry(key.clone())
                 .or_insert_with(|| EventRecord {
                     payload_schema,
+                    schema_override,
                     instances: BTreeMap::new(),
                 });
             entry
@@ -1460,6 +1473,7 @@ fn snapshot_of(key: &ContractKey, c: &ContractEntry) -> Contract {
         response_schema: Arc::clone(&c.response_schema),
         payload_hash: String::new(),
         response_hash: String::new(),
+        schema_override: c.schema_override,
         services: c.instances.values().cloned().collect(),
         instances: c.instances.keys().cloned().collect(),
     }
@@ -1470,6 +1484,7 @@ fn event_snapshot(key: &EventKey, e: &EventRecord) -> EventEntry {
         key: key.clone(),
         payload_schema: Arc::clone(&e.payload_schema),
         payload_hash: String::new(),
+        schema_override: e.schema_override,
         services: e.instances.values().cloned().collect(),
         instances: e.instances.keys().cloned().collect(),
     }
@@ -2511,6 +2526,7 @@ mod tests {
             subscription: false,
             payload_schema: payload.into(),
             response_schema: response.into(),
+            schema_override: false,
         }
     }
 
@@ -3225,6 +3241,7 @@ mod tests {
                 payload_version: pv,
             },
             payload_schema: payload.into(),
+            schema_override: false,
         }
     }
 

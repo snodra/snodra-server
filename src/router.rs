@@ -4345,6 +4345,7 @@ mod tests {
                 subscription: false,
                 payload_schema: r#"{"type":"object"}"#.into(),
                 response_schema: r#"{"type":"object"}"#.into(),
+                schema_override: false,
             };
             let types = RegisteredTypes {
                 command_types: vec!["orders.Place".into()],

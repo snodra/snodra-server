@@ -21,6 +21,8 @@ pub struct EntryView {
     pub response_schema: Value,
     pub payload_hash: String,
     pub response_hash: String,
+    /// The schemas are checked-in overrides rather than generated from the message types.
+    pub schema_override: bool,
     pub services: Vec<String>,
     pub instances: Vec<String>,
 }
@@ -34,6 +36,8 @@ pub struct EventView {
     pub version: u32,
     pub schema: Value,
     pub hash: String,
+    /// The schema is a checked-in override rather than generated from the message type.
+    pub schema_override: bool,
     pub services: Vec<String>,
     pub instances: Vec<String>,
 }
@@ -71,6 +75,7 @@ impl CatalogView {
                 response_schema: schema(&c.response_schema),
                 payload_hash: c.payload_hash.clone(),
                 response_hash: c.response_hash.clone(),
+                schema_override: c.schema_override,
                 services: c.services.iter().cloned().collect(),
                 instances: c.instances.iter().cloned().collect(),
             })
@@ -89,6 +94,7 @@ impl CatalogView {
                 version: e.key.payload_version,
                 schema: schema(&e.payload_schema),
                 hash: e.payload_hash.clone(),
+                schema_override: e.schema_override,
                 services: e.services.iter().cloned().collect(),
                 instances: e.instances.iter().cloned().collect(),
             })
@@ -139,6 +145,7 @@ mod tests {
             response_schema: response.into(),
             payload_hash: schema_hash(payload),
             response_hash: schema_hash(response),
+            schema_override: kind == ContractKind::Query,
             services: set(services),
             instances: set(&["i-2", "i-1"]),
         }
@@ -153,6 +160,7 @@ mod tests {
             },
             payload_schema: schema.into(),
             payload_hash: schema_hash(schema),
+            schema_override: v == 2,
             services: set(&["billing", "audit"]),
             instances: set(&["b-1"]),
         }
@@ -198,6 +206,8 @@ mod tests {
             schema_hash(r#"{"properties":{"id":{"type":"string"}},"type":"object"}"#)
         );
         assert!(entries[1]["responseHash"].is_string());
+        assert_eq!(entries[0]["schemaOverride"], true);
+        assert_eq!(entries[1]["schemaOverride"], false);
     }
 
     #[test]
@@ -234,6 +244,8 @@ mod tests {
             serde_json::json!(["audit", "billing"])
         );
         assert_eq!(events[1]["instances"], serde_json::json!(["b-1"]));
+        assert_eq!(events[0]["schemaOverride"], false);
+        assert_eq!(events[1]["schemaOverride"], true);
     }
 
     #[test]

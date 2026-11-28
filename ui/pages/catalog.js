@@ -31,6 +31,10 @@ function schemaBlock(label, schema, hash) {
       : h('pre', { class: 'payload' }, JSON.stringify(schema, null, 2)));
 }
 
+/** A schema checked in by the service instead of generated from its message type. */
+const overrideBadge = () => badge('plain', 'override',
+  'The service declared a checked-in schema instead of one generated from the message type');
+
 export default {
   id: 'catalog',
   title: 'Catalogue',
@@ -77,11 +81,14 @@ export default {
         const expanded = open.has(item.key);
         const id = `catalog-detail-${caption.toLowerCase()}-${n}`;
         rows.push(row([
-          h('button', {
-            type: 'button', class: 'disclose mono', 'aria-expanded': expanded ? 'true' : 'false', 'aria-controls': id,
-            title: expanded ? 'Hide the schemas' : 'Show the schemas',
-            on: { click: () => toggle(item.key) },
-          }, item.type),
+          [
+            h('button', {
+              type: 'button', class: 'disclose mono', 'aria-expanded': expanded ? 'true' : 'false', 'aria-controls': id,
+              title: expanded ? 'Hide the schemas' : 'Show the schemas',
+              on: { click: () => toggle(item.key) },
+            }, item.type),
+            item.override ? [' ', overrideBadge()] : null,
+          ],
           ...item.cells,
         ]));
         if (expanded) {
@@ -134,6 +141,7 @@ export default {
         fill(contracts, ...section('Contracts', headers, entries.map((e) => ({
           key: entryKey(e),
           type: e.type,
+          override: e.schemaOverride,
           cells: [
             badge('plain', e.kind, e.kind === 'query' ? 'Query' : 'Command'),
             num(`v${e.payloadVersion}`),
@@ -161,6 +169,7 @@ export default {
         fill(events, ...section('Events', headers, evs.map((e) => ({
           key: eventKey(e),
           type: e.type,
+          override: e.schemaOverride,
           cells: [
             num(`v${e.version}`),
             services(e.services),

@@ -64,6 +64,8 @@ pub struct Contract {
     pub response_schema: Arc<str>,
     pub payload_hash: String,
     pub response_hash: String,
+    /// The schemas are checked-in overrides, as the first instance declared them. Informational.
+    pub schema_override: bool,
     pub services: BTreeSet<String>,
     pub instances: BTreeSet<String>,
 }
@@ -93,6 +95,8 @@ pub struct EventEntry {
     pub key: EventKey,
     pub payload_schema: Arc<str>,
     pub payload_hash: String,
+    /// The schema is a checked-in override, as the first consumer declared it. Informational.
+    pub schema_override: bool,
     pub services: BTreeSet<String>,
     pub instances: BTreeSet<String>,
 }

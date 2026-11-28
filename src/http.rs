@@ -1636,6 +1636,7 @@ mod tests {
             subscription: false,
             payload_schema: r#"{"properties":{"id":{"type":"string"}},"type":"object"}"#.into(),
             response_schema: r#"{"type":"object"}"#.into(),
+            schema_override: kind == Kind::Query,
         };
         let ctx = ContextId::default();
         let types = RegisteredTypes {
@@ -1657,6 +1658,7 @@ mod tests {
                     payload_version: 3,
                 },
                 payload_schema: r#"{"type":"object"}"#.into(),
+                schema_override: true,
             }],
             ..RegisteredTypes::default()
         };
@@ -1709,6 +1711,9 @@ mod tests {
         assert_eq!(events[0]["version"], 3);
         assert_eq!(events[0]["schema"], serde_json::json!({"type": "object"}));
         assert_eq!(events[0]["services"], serde_json::json!(["audit"]));
+        assert_eq!(entries[0]["schemaOverride"], true, "declared as an override");
+        assert_eq!(entries[1]["schemaOverride"], false);
+        assert_eq!(events[0]["schemaOverride"], true);
     }
 
     #[tokio::test]
@@ -1730,6 +1735,7 @@ mod tests {
                 subscription: false,
                 payload_schema: r#"{"type":"object"}"#.into(),
                 response_schema: r#"{"type":"object"}"#.into(),
+                schema_override: false,
             }],
             ..Default::default()
         };

@@ -225,6 +225,7 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
             subscription: c.subscription,
             payload_schema: payload_schema.into(),
             response_schema: response_schema.into(),
+            schema_override: c.schema_override,
         });
     }
     let mut events = Vec::with_capacity(reg.event_contracts.len());
@@ -242,6 +243,7 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
                 payload_version: e.payload_version,
             },
             payload_schema: payload_schema.into(),
+            schema_override: e.schema_override,
         });
     }
     Ok(RegisteredTypes {
@@ -1393,6 +1395,32 @@ mod tests {
         assert_eq!(&*cat[0].response_schema, r#"{"r":1}"#);
         assert_eq!(cat[0].instances.len(), 1);
         assert!(cat[0].instances.contains("i1"));
+        assert!(!cat[0].schema_override);
+    }
+
+    #[test]
+    fn schema_override_is_stored_with_a_contract_and_an_event() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let mut contract = message_contract("orders.PlaceOrder", br#"{"v":1}"#, br#"{"r":1}"#);
+        contract.schema_override = true;
+        let reg = Register {
+            event_contracts: vec![EventContract {
+                r#type: "orders.OrderPlaced".into(),
+                payload_version: 1,
+                payload_schema: br#"{"a":1}"#.to_vec(),
+                schema_override: true,
+            }],
+            ..register_with("i1", "orders", vec![contract], vec![])
+        };
+        let types = validated_registration(&reg).unwrap();
+        assert!(matches!(
+            ctx.register(token, &reg, &types, &Placement::default()),
+            Some(Ok(()))
+        ));
+        assert!(registry.catalog()[0].schema_override);
+        assert!(registry.events()[0].schema_override);
     }
 
     #[test]
