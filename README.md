@@ -32,16 +32,17 @@ state, and the server only routes.
 - **Multi-server** without server-to-server traffic: every instance is independent.
 - **Authentication** by static token, an OAuth2/OIDC JWT or mTLS, with per-service ACLs.
 - **Dashboard**: live topology, types, the schema catalogue (with the recent registrations refused for a schema conflict), processors, streams and the event browser, served from the same binary.
-- **Schema catalogue**: on by default, the hub keeps the contracts the connected services declare and routes a request to the instances that serve the version it names. `SNODRA_SERVER_CATALOG=off` removes it: contracts are ignored, routing goes by type name alone, and the catalogue views are empty.
+- **Schema catalogue**: on by default, the hub keeps the contracts the connected services declare and routes a request to the instances that serve the version it names. `SNODRA_SERVER_CATALOG=off` removes it: contracts are ignored, routing goes by type name alone, and the catalogue views are empty. With it on the hub refuses a `Register` that carries no contracts, and the released client libraries do not send contracts yet, so run the hub with `SNODRA_SERVER_CATALOG=off` until they do.
 - **One protocol, four clients**: the Kotlin, Rust, Go and Python libraries speak `snodra.hub.v1`.
 
 ## Run it
 
 ```sh
-docker run --rm -p 7000:7000 -p 7001:7001 snodra/snodra-server:0.7.0
+docker run --rm -p 7000:7000 -p 7001:7001 -e SNODRA_SERVER_CATALOG=off snodra/snodra-server:0.7.0
 ```
 
-gRPC is on `7000`, the dashboard on <http://localhost:7001>. With no configuration it accepts anonymous
+gRPC is on `7000`, the dashboard on <http://localhost:7001>. `SNODRA_SERVER_CATALOG=off` is there because the
+released client libraries declare no contracts yet (see Schema catalogue above). With no configuration it accepts anonymous
 clients, which is the quickest way to try it; production settings are in the
 [server configuration](https://snodra.damoreira.com/docs/server/configuration/server/).
 
