@@ -167,8 +167,9 @@ message Register {
   //
   // A Register with a missing, extra, duplicate or disagreeing contract, or a schema that breaks
   // the limits (see MessageContract), fails with INVALID_ARGUMENT. A contract whose
-  // (type, payload_version, response_version) is live, served by another instance, with a
-  // different schema fails with FAILED_PRECONDITION: a changed schema needs a new version.
+  // (type, payload_version, response_version) is live with a different schema, served by any
+  // instance (this one included), fails with FAILED_PRECONDITION: a changed schema needs a new
+  // version.
   //
   // A hub whose catalogue is switched off ignores contracts and event_contracts, and serves every
   // type as payload version 1, response version 1.
@@ -588,7 +589,8 @@ message Credentials {
   oneof kind {
     // Static pre-shared token.
     string token = 1;
-    // Client-credentials access token (JWT) issued by the OAuth2 provider; its azp claim names the service.
+    // Client-credentials access token (JWT) issued by the OAuth2 provider; its azp claim names the
+    // service.
     string jwt = 2;
   }
 }
@@ -630,8 +632,9 @@ enum RequestMode {
   // instance gets anything.
   SCATTER_GATHER = 1;
   // One live instance serving the request's contract gets the Request (mode STREAMING, id
-  // "<id>#1", the sender's initial_credit) and answers with ReplyParts and a ReplyEnd, relayed to the sender under the
-  // sender's credits (initial_credit, then Flow). A subscription type fails with INVALID_REQUEST.
+  // "<id>#1", the sender's initial_credit) and answers with ReplyParts and a ReplyEnd, relayed to
+  // the sender under the sender's credits (initial_credit, then Flow). A subscription type fails
+  // with INVALID_REQUEST.
   STREAMING = 2;
   // The initial result comes from one live instance serving the request's contract (an ordinary
   // unary Request "<id>#0"); every live instance serving that contract gets the Request with mode
@@ -670,8 +673,10 @@ message Request {
   // a uint32 (no sign, no leading zero, no whitespace); anything else fails with INVALID_REQUEST.
   // The hub routes the request to an instance serving that exact contract
   // (type, payload version, response version) and passes the headers to the handler unchanged.
-  // When no live contract serves the request, it fails with NO_HANDLER, naming the versions that
-  // are live. A hub whose catalogue is switched off ignores both headers.
+  // The reply is the requested response version, so it needs no version header of its own: the
+  // hub routes only to an instance serving the exact payload and response contract. When no live
+  // contract serves the request, it fails with NO_HANDLER, naming the versions that are live. A
+  // hub whose catalogue is switched off ignores both headers.
   map<string, string> headers = 6;
   // Per-request timeout hint in milliseconds. The hub uses it to emit TIMEOUT if no Reply
   // arrives in time. The effective timeout is, with override = the hub's per-type override for
