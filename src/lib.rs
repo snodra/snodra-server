@@ -4,6 +4,7 @@
 pub mod api;
 pub mod assets;
 pub mod auth;
+pub mod catalog;
 pub mod cli;
 pub mod client;
 pub mod config;
