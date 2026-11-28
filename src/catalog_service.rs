@@ -44,8 +44,8 @@ fn entry(contract: Contract) -> CatalogEntry {
         kind: contract.kind as i32,
         payload_version: contract.key.payload_version,
         response_version: contract.key.response_version,
-        payload_schema: contract.payload_schema.into_bytes(),
-        response_schema: contract.response_schema.into_bytes(),
+        payload_schema: contract.payload_schema.as_bytes().to_vec(),
+        response_schema: contract.response_schema.as_bytes().to_vec(),
         services: contract.services.into_iter().collect(),
         instances: contract.instances.into_iter().collect(),
     }

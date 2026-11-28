@@ -9,19 +9,22 @@
 //!   (and mode SUBSCRIPTION for those types only);
 //! - when the last instance of a service listing a type goes away the service keeps ownership for
 //!   `owner_grace` so a restarting service does not lose its types; `sweep` then drops it;
-//! - commands with a routing key go to one instance of the owning service chosen by consistent
+//! - a request is routed by contract: `(type, payload version, response version)`. Each live
+//!   contract keeps the instances serving it (a catalogue-off registration serves every type as
+//!   the implicit `(1, 1)`);
+//! - commands with a routing key go to one instance serving the contract, chosen by consistent
 //!   hashing over a ring weighted by each instance's load factor (same key, same instance while
-//!   membership is stable; identical on every hub);
-//! - commands without a key and all queries return every live instance of the owning service
+//!   membership is stable; identical on every hub). Only an exclusive command contract has a ring;
+//! - commands without a key and all queries return every live instance serving the contract
 //!   (of every owner, for a shared type) ([`Target::Candidates`]); the router picks one by tag
-//!   match and load. [`Registry::pick`] keeps the plain round-robin choice for callers
+//!   match and load. [`Registry::pick_for`] keeps the plain round-robin choice for callers
 //!   without load information;
-//! - a scatter-gather query goes to every live instance of every owner that lists the type
-//!   ([`Registry::scatter_targets`]).
+//! - a scatter-gather query goes to every live instance serving the contract
+//!   ([`Registry::scatter_targets_for`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh64::xxh64;
@@ -102,8 +105,8 @@ pub struct ScatterPool {
     pub targets: Vec<ScatterTarget>,
 }
 
-/// The instances a streaming query may go to: those of every owner that list
-/// the type, sorted by id, with the rotation counter of the type (shared) or of its service.
+/// The instances a streaming query may go to: those serving the contract, sorted by id, with the
+/// rotation counter of the contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamPool {
     pub kind: Kind,
@@ -123,7 +126,7 @@ pub struct RegisteredTypes {
     pub subscription_query_types: Vec<String>,
     /// One contract per declared command or query type (see [`RegisteredContract`]). Empty when
     /// the catalogue is off or the client sends none; a declared type without a contract is
-    /// either refused ([`RegisterError::MissingContract`]) or left name-only, per
+    /// either refused ([`RegisterError::MissingContract`]) or served as the implicit `(1, 1)`, per
     /// [`Registry::register_contracts`].
     pub contracts: Vec<RegisteredContract>,
     /// One contract per consumed event type (see [`RegisteredEvent`]). Events are catalogued but
@@ -142,9 +145,9 @@ pub struct RegisteredContract {
     pub shared: bool,
     pub subscription: bool,
     /// Canonical JSON Schema document of the payload ([`crate::catalog::canonical_json`] output).
-    pub payload_schema: String,
+    pub payload_schema: Arc<str>,
     /// Canonical JSON Schema document of the response.
-    pub response_schema: String,
+    pub response_schema: Arc<str>,
 }
 
 /// The contract one `Register` declares for an event type it consumes: the event type's payload
@@ -155,7 +158,7 @@ pub struct RegisteredContract {
 pub struct RegisteredEvent {
     pub key: EventKey,
     /// Canonical JSON Schema document of the payload ([`crate::catalog::canonical_json`] output).
-    pub payload_schema: String,
+    pub payload_schema: Arc<str>,
 }
 
 /// What the registry decided for a request.
@@ -163,8 +166,8 @@ pub struct RegisteredEvent {
 pub enum Target {
     /// A keyed command: the ring's instance (affinity, never rerouted).
     Keyed(InstanceId),
-    /// Every live instance of the owner, sorted by id, and a per-service rotation counter for
-    /// round-robin tie-breaks (it advances on every pick).
+    /// Every live instance serving the contract, sorted by id, and a per-contract rotation counter
+    /// for round-robin tie-breaks (it advances on every pick).
     Candidates {
         candidates: Vec<Candidate>,
         rotation: usize,
@@ -496,8 +499,6 @@ struct Owner {
     subscription: bool,
     /// Owning services, sorted. Never empty (an emptied owner is removed with its type).
     services: BTreeMap<String, Holding>,
-    /// Round-robin counter of a shared type (an exclusive type uses its service's).
-    rr: usize,
 }
 
 impl Owner {
@@ -534,10 +535,7 @@ impl Owner {
 
 #[derive(Default)]
 struct ServiceEntry {
-    /// Sorted so round-robin order is deterministic.
     instances: BTreeSet<InstanceId>,
-    ring: Ring,
-    rr: usize,
 }
 
 struct InstanceEntry {
@@ -553,17 +551,28 @@ struct InstanceEntry {
     placement: Placement,
 }
 
+/// A contract of a `Register` that passed the checks, waiting to be recorded.
+struct PendingContract {
+    key: ContractKey,
+    kind: Kind,
+    shared: bool,
+    subscription: bool,
+    payload_schema: Arc<str>,
+    response_schema: Arc<str>,
+}
+
 /// One live contract `(type, payload version, response version)` and the instances serving it.
 struct ContractEntry {
     kind: Kind,
     shared: bool,
     subscription: bool,
-    payload_schema: String,
-    response_schema: String,
+    payload_schema: Arc<str>,
+    response_schema: Arc<str>,
     /// Instance id -> service name. Never empty while the entry is in the map (the last instance
     /// to leave strips it).
     instances: BTreeMap<String, String>,
-    /// Consistent-hash ring over the instances serving the contract (a keyed command).
+    /// Consistent-hash ring over the instances serving the contract. Built only for an exclusive
+    /// command, the one kind a routing key places; empty otherwise.
     ring: Ring,
     /// Round-robin counter shared by the unkeyed [`Registry::pick_target_for`] and
     /// [`Registry::stream_candidates_for`] pools.
@@ -571,6 +580,11 @@ struct ContractEntry {
 }
 
 impl ContractEntry {
+    /// Whether a routing key places requests on this contract: an exclusive command.
+    fn keyed(&self) -> bool {
+        !self.shared && self.kind == Kind::Command
+    }
+
     fn first_service(&self) -> String {
         self.instances.values().next().cloned().unwrap_or_default()
     }
@@ -579,7 +593,7 @@ impl ContractEntry {
 /// One live event contract `(type, payload version)` and the instances consuming it. Events are
 /// catalogued but never routed.
 struct EventRecord {
-    payload_schema: String,
+    payload_schema: Arc<str>,
     /// Instance id -> service name. Never empty while the record is in the map (the last consumer
     /// to leave strips it).
     instances: BTreeMap<String, String>,
@@ -617,7 +631,9 @@ impl Inner {
         for key in &entry.contracts {
             let empty = self.contracts.get_mut(key).is_some_and(|c| {
                 c.instances.remove(instance_id);
-                c.ring.remove(instance_id);
+                if c.keyed() {
+                    c.ring.remove(instance_id);
+                }
                 c.instances.is_empty()
             });
             if empty {
@@ -636,7 +652,6 @@ impl Inner {
         }
         if let Some(svc) = self.services.get_mut(&entry.service) {
             svc.instances.remove(instance_id);
-            svc.ring.remove(instance_id);
             if svc.instances.is_empty() {
                 self.services.remove(&entry.service);
             }
@@ -668,7 +683,9 @@ impl Registry {
         }
     }
 
-    /// [`Registry::register_with`] with the default placement (load factor 100, no tags).
+    /// [`Registry::register_with`] with the default placement (load factor 100, no tags). A test
+    /// helper: the hub registers through [`Registry::register_contracts`].
+    #[cfg(test)]
     pub fn register(
         &self,
         ctx: &ContextId,
@@ -688,6 +705,7 @@ impl Registry {
     }
 
     /// [`Registry::register_types`] without shared query types.
+    #[cfg(test)]
     pub fn register_with(
         &self,
         ctx: &ContextId,
@@ -710,8 +728,9 @@ impl Registry {
 
     /// Atomic: on error nothing changes. Replaces a previous registration of the same instance.
     /// A load factor of 0 in `placement` reads as 100. Contracts are not required (the catalogue
-    /// off path): a declared type without a contract stays name-only, so this is
+    /// off path): a declared type without a contract is served as the implicit `(1, 1)`, so this is
     /// [`Registry::register_contracts`] with `require_contracts = false`.
+    #[cfg(test)]
     pub fn register_types(
         &self,
         ctx: &ContextId,
@@ -726,8 +745,8 @@ impl Registry {
     /// [`Registry::register_types`] with the contract rule. When `require_contracts` is true every
     /// declared command/query type must have exactly one contract; a missing, extra or duplicate
     /// contract is a [`RegisterError`]. When false (catalogue off), a type without a contract is
-    /// left name-only and [`Registry::pick_target`] keeps routing by name; a declared contract is
-    /// still validated and stored. A contract version of 0 reads as 1 (never a distinct contract),
+    /// served as the implicit `(1, 1)` with empty schemas; a declared contract is still validated
+    /// and stored. A contract version of 0 reads as 1 (never a distinct contract),
     /// and a live contract with the same key but different content is refused as a whole.
     pub fn register_contracts(
         &self,
@@ -822,8 +841,7 @@ impl Registry {
         for (t, kind, is_shared, is_subscription) in &wanted {
             declared.insert(t.as_str(), (*kind, *is_shared, *is_subscription));
         }
-        // (key, kind, shared, subscription, payload_schema, response_schema)
-        let mut contracts: Vec<(ContractKey, Kind, bool, bool, String, String)> = Vec::new();
+        let mut contracts: Vec<PendingContract> = Vec::new();
         let mut contracted: HashSet<&str> = HashSet::new();
         for c in &types.contracts {
             let key = ContractKey {
@@ -847,14 +865,14 @@ impl Registry {
                     reason: ContractConflictReason::Duplicate,
                 });
             }
-            contracts.push((
+            contracts.push(PendingContract {
                 key,
-                c.kind,
-                c.shared,
-                c.subscription,
-                c.payload_schema.clone(),
-                c.response_schema.clone(),
-            ));
+                kind: c.kind,
+                shared: c.shared,
+                subscription: c.subscription,
+                payload_schema: Arc::clone(&c.payload_schema),
+                response_schema: Arc::clone(&c.response_schema),
+            });
         }
         if require_contracts {
             for (t, _, _, _) in &wanted {
@@ -866,32 +884,33 @@ impl Registry {
             }
         } else {
             // Catalogue off: a declared type without a contract is stored as an implicit (1,1)
-            // with empty schemas; name-only routing keeps working.
+            // with empty schemas.
+            let empty: Arc<str> = Arc::from("");
             for (t, kind, is_shared, is_subscription) in &wanted {
                 if !contracted.contains(t.as_str()) {
-                    contracts.push((
-                        ContractKey {
+                    contracts.push(PendingContract {
+                        key: ContractKey {
                             type_name: (*t).clone(),
                             payload_version: 1,
                             response_version: 1,
                         },
-                        *kind,
-                        *is_shared,
-                        *is_subscription,
-                        String::new(),
-                        String::new(),
-                    ));
+                        kind: *kind,
+                        shared: *is_shared,
+                        subscription: *is_subscription,
+                        payload_schema: Arc::clone(&empty),
+                        response_schema: Arc::clone(&empty),
+                    });
                 }
             }
         }
         // A live contract with the same key but different content is refused.
-        for (key, _, _, _, payload_schema, response_schema) in &contracts {
-            if let Some(live) = inner.contracts.get(key)
-                && (live.payload_schema != *payload_schema
-                    || live.response_schema != *response_schema)
+        for c in &contracts {
+            if let Some(live) = inner.contracts.get(&c.key)
+                && (live.payload_schema != c.payload_schema
+                    || live.response_schema != c.response_schema)
             {
                 return Err(RegisterError::ContractConflict {
-                    contract: ConflictingContract::Message(key.clone()),
+                    contract: ConflictingContract::Message(c.key.clone()),
                     reason: ContractConflictReason::DifferentSchema,
                 });
             }
@@ -899,7 +918,7 @@ impl Registry {
         // Event contracts: consumed events are catalogued but never routed. A version of 0 reads
         // as 1, one contract per event type, and a live event with the same key but different
         // content is refused as a whole.
-        let mut events: Vec<(EventKey, String)> = Vec::new();
+        let mut events: Vec<(EventKey, Arc<str>)> = Vec::new();
         let mut seen_events: HashSet<&str> = HashSet::new();
         for e in &types.events {
             let key = EventKey {
@@ -920,7 +939,7 @@ impl Registry {
                     reason: ContractConflictReason::DifferentSchema,
                 });
             }
-            events.push((key, e.payload_schema.clone()));
+            events.push((key, Arc::clone(&e.payload_schema)));
         }
 
         let now = Instant::now();
@@ -932,7 +951,6 @@ impl Registry {
                 shared: *is_shared,
                 subscription: *is_subscription,
                 services: BTreeMap::new(),
-                rr: 0,
             });
             let hold = owner.services.entry(service.to_string()).or_default();
             hold.holders += 1;
@@ -941,14 +959,17 @@ impl Registry {
 
         let svc = inner.services.entry(service.to_string()).or_default();
         svc.instances.insert(instance_id.to_string());
-        // An instance without types (a sender only, or one stopping gracefully: its last
-        // Register is empty) is no routing target: not on the ring, not a candidate.
-        if !wanted.is_empty() {
-            svc.ring.add(instance_id, vnodes_for(placement.load_factor));
-        }
 
         let mut instance_contracts: Vec<ContractKey> = Vec::new();
-        for (key, kind, shared, subscription, payload_schema, response_schema) in contracts {
+        for PendingContract {
+            key,
+            kind,
+            shared,
+            subscription,
+            payload_schema,
+            response_schema,
+        } in contracts
+        {
             let entry = inner
                 .contracts
                 .entry(key.clone())
@@ -956,8 +977,8 @@ impl Registry {
                     kind,
                     shared,
                     subscription,
-                    payload_schema: payload_schema.clone(),
-                    response_schema: response_schema.clone(),
+                    payload_schema,
+                    response_schema,
                     instances: BTreeMap::new(),
                     ring: Ring::default(),
                     rr: 0,
@@ -966,9 +987,11 @@ impl Registry {
                 .instances
                 .entry(instance_id.to_string())
                 .or_insert_with(|| service.to_string());
-            entry
-                .ring
-                .add(instance_id, vnodes_for(placement.load_factor));
+            if entry.keyed() {
+                entry
+                    .ring
+                    .add(instance_id, vnodes_for(placement.load_factor));
+            }
             instance_contracts.push(key);
         }
         let mut instance_events: Vec<EventKey> = Vec::new();
@@ -977,7 +1000,7 @@ impl Registry {
                 .events
                 .entry(key.clone())
                 .or_insert_with(|| EventRecord {
-                    payload_schema: payload_schema.clone(),
+                    payload_schema,
                     instances: BTreeMap::new(),
                 });
             entry
@@ -1014,21 +1037,10 @@ impl Registry {
         self.inner.lock().unwrap().remove_instance(instance_id, now)
     }
 
-    /// The plain choice: the ring for keyed commands, else round-robin over the candidates.
-    pub fn pick(
-        &self,
-        ctx: &ContextId,
-        type_name: &str,
-        routing_key: &str,
-    ) -> Result<(Kind, InstanceId), PickError> {
-        let (kind, target) = self.pick_target(ctx, type_name, routing_key)?;
-        Ok((kind, choose_plain(target)))
-    }
-
     /// The plain contract-aware choice: the ring for keyed commands, else round-robin over the
     /// candidates serving the `(type, payload_version, response_version)` contract. A version of 0
-    /// reads as 1. This mirrors [`Registry::pick`] for callers without load information; the router
-    /// uses [`Registry::pick_target_for`] and its own tag-aware choice.
+    /// reads as 1. For callers without load information; the router uses
+    /// [`Registry::pick_target_for`] and its own tag-aware choice.
     pub fn pick_for(
         &self,
         ctx: &ContextId,
@@ -1045,121 +1057,6 @@ impl Registry {
             routing_key,
         )?;
         Ok((kind, choose_plain(target)))
-    }
-
-    /// The ring target of a keyed command, or every live instance of the owner (of every owner,
-    /// for a shared type).
-    pub fn pick_target(
-        &self,
-        ctx: &ContextId,
-        type_name: &str,
-        routing_key: &str,
-    ) -> Result<(Kind, Target), PickError> {
-        check_context(ctx);
-        let mut inner = self.inner.lock().unwrap();
-        let Inner {
-            types,
-            services,
-            instances,
-            ..
-        } = &mut *inner;
-        let owner = types.get_mut(type_name).ok_or(PickError::UnknownType)?;
-        let kind = owner.kind;
-        if owner.holders() == 0 {
-            return Err(owner.no_live_instance());
-        }
-        if !owner.shared {
-            let service = owner.first_service();
-            let svc = services
-                .get_mut(&service)
-                .filter(|s| !s.instances.is_empty())
-                .ok_or_else(|| owner.no_live_instance())?;
-            if kind == Kind::Command && !routing_key.is_empty() {
-                let id = ring_instance(&service, routing_key, &svc.ring)
-                    .ok_or_else(|| owner.no_live_instance())?;
-                return Ok((kind, Target::Keyed(id)));
-            }
-            let candidates = candidates_of(svc, instances);
-            if candidates.is_empty() {
-                return Err(owner.no_live_instance());
-            }
-            let (candidates, rotation) = candidates_pool(candidates, &mut svc.rr);
-            return Ok((
-                kind,
-                Target::Candidates {
-                    candidates,
-                    rotation,
-                },
-            ));
-        }
-        // A shared query type: one pool over every live owner, one rotation per type.
-        let candidates: Vec<Candidate> = owner
-            .live_services()
-            .filter_map(|s| services.get(s))
-            .flat_map(|svc| candidates_of(svc, instances))
-            .collect();
-        if candidates.is_empty() {
-            return Err(owner.no_live_instance());
-        }
-        let (candidates, rotation) = candidates_pool(candidates, &mut owner.rr);
-        Ok((
-            kind,
-            Target::Candidates {
-                candidates,
-                rotation,
-            },
-        ))
-    }
-
-    /// Every live instance of every owner of `type_name` that lists the type (on an exclusive
-    /// type, those instances of its owner), sorted by service then instance id, the type's
-    /// kind (the router rejects a scatter-gather command) and whether it is a subscription type
-    /// (the router rejects that too). Unlike unary routing, an instance of
-    /// an owner that did not register the type is no target: during a rolling deploy that adds
-    /// a type, the old instances would only answer `NO_HANDLER`, a failed part in every gather.
-    pub fn scatter_targets(
-        &self,
-        ctx: &ContextId,
-        type_name: &str,
-    ) -> Result<ScatterPool, PickError> {
-        check_context(ctx);
-        let inner = self.inner.lock().unwrap();
-        let owner = inner.types.get(type_name).ok_or(PickError::UnknownType)?;
-        let lists_type = |id: &InstanceId| {
-            inner
-                .instances
-                .get(id)
-                .is_some_and(|e| e.types.iter().any(|(t, _)| t == type_name))
-        };
-        let targets: Vec<ScatterTarget> = owner
-            .live_services()
-            .filter_map(|s| inner.services.get(s).map(|svc| (s, svc)))
-            .flat_map(|(s, svc)| {
-                svc.instances
-                    .iter()
-                    .filter(|id| lists_type(id))
-                    .map(|id| ScatterTarget {
-                        id: id.clone(),
-                        service: s.clone(),
-                    })
-            })
-            .collect();
-        if targets.is_empty() {
-            return Err(owner.no_live_instance());
-        }
-        Ok(ScatterPool {
-            kind: owner.kind,
-            subscription: owner.subscription,
-            targets,
-        })
-    }
-
-    /// Whether `type_name` is a subscription type (`Register.subscription_query_types`) of its
-    /// owners. False for an unknown type.
-    pub fn is_subscription_type(&self, ctx: &ContextId, type_name: &str) -> bool {
-        check_context(ctx);
-        let inner = self.inner.lock().unwrap();
-        inner.types.get(type_name).is_some_and(|o| o.subscription)
     }
 
     /// Whether the `(type, payload_version, response_version)` contract is a subscription type.
@@ -1183,65 +1080,11 @@ impl Registry {
         inner.contracts.get(&key).is_some_and(|c| c.subscription)
     }
 
-    /// The candidates of a streaming query: like the unkeyed pool of [`Registry::pick_target`]
-    /// (every live instance of the owner, or of every owner of a shared type, one rotation per
-    /// type), but, as for [`Registry::scatter_targets`], only the instances that list the type
-    /// (a target must serve it). The router chooses among them as for any unkeyed request. The
-    /// type's kind is reported for the router to reject a command.
-    pub fn stream_candidates(
-        &self,
-        ctx: &ContextId,
-        type_name: &str,
-    ) -> Result<StreamPool, PickError> {
-        check_context(ctx);
-        let mut inner = self.inner.lock().unwrap();
-        let Inner {
-            types,
-            services,
-            instances,
-            ..
-        } = &mut *inner;
-        let owner = types.get_mut(type_name).ok_or(PickError::UnknownType)?;
-        let kind = owner.kind;
-        let subscription = owner.subscription;
-        if owner.holders() == 0 {
-            return Err(owner.no_live_instance());
-        }
-        let lists_type = |c: &Candidate| {
-            instances
-                .get(&c.id)
-                .is_some_and(|e| e.types.iter().any(|(t, _)| t == type_name))
-        };
-        let candidates: Vec<Candidate> = owner
-            .live_services()
-            .filter_map(|s| services.get(s))
-            .flat_map(|svc| candidates_of(svc, instances))
-            .filter(lists_type)
-            .collect();
-        if candidates.is_empty() {
-            return Err(owner.no_live_instance());
-        }
-        let (candidates, rotation) = if owner.shared {
-            candidates_pool(candidates, &mut owner.rr)
-        } else {
-            let svc = services
-                .get_mut(&owner.first_service())
-                .ok_or_else(|| owner.no_live_instance())?;
-            candidates_pool(candidates, &mut svc.rr)
-        };
-        Ok(StreamPool {
-            kind,
-            subscription,
-            candidates,
-            rotation,
-        })
-    }
-
     /// The contract-aware ring target of a keyed command, or every live instance serving the
     /// `(type, payload_version, response_version)` contract (of every service, for a shared
-    /// type). A version of 0 reads as 1. The router reads the reserved headers and calls this;
-    /// the plain [`Registry::pick_target`] stays name-only for the catalogue-off path. Returns
-    /// [`PickError::UnknownType`] when no instance serves the contract.
+    /// type). A version of 0 reads as 1. The router reads the reserved headers and calls this
+    /// (with the catalogue off, for the implicit `(1, 1)`). Returns [`PickError::UnknownType`]
+    /// when no instance serves the contract.
     pub fn pick_target_for(
         &self,
         ctx: &ContextId,
@@ -1520,6 +1363,31 @@ impl Registry {
             .collect()
     }
 
+    /// Every live contract of `type_name`, sorted by versions, hashes empty: a range over the
+    /// sorted map, so no other type's schema is copied.
+    pub fn contracts_of(&self, type_name: &str) -> Vec<Contract> {
+        let lowest = ContractKey {
+            type_name: type_name.to_string(),
+            payload_version: 0,
+            response_version: 0,
+        };
+        let inner = self.inner.lock().unwrap();
+        inner
+            .contracts
+            .range(lowest..)
+            .take_while(|(key, _)| key.type_name == type_name)
+            .map(|(key, c)| snapshot_of(key, c))
+            .collect()
+    }
+
+    /// [`Registry::contracts_of`] with the schema hashes, computed after the lock is released.
+    pub fn catalog_of(&self, type_name: &str) -> Vec<Contract> {
+        self.contracts_of(type_name)
+            .into_iter()
+            .map(with_hashes)
+            .collect()
+    }
+
     /// The live contract with exactly this key, without the schema hashes (empty strings): one
     /// map lookup under the lock, nothing else is copied.
     pub fn contract(&self, key: &ContractKey) -> Option<Contract> {
@@ -1557,24 +1425,33 @@ impl Registry {
     /// Every live event contract, sorted by type, then payload version. The catalogue API reads
     /// this snapshot; an event with no consumer is stripped.
     pub fn events(&self) -> Vec<EventEntry> {
-        let mut events: Vec<EventEntry> = {
+        let events = {
             let inner = self.inner.lock().unwrap();
             inner
                 .events
                 .iter()
-                .map(|(key, e)| EventEntry {
-                    key: key.clone(),
-                    payload_schema: e.payload_schema.clone(),
-                    payload_hash: String::new(),
-                    services: e.instances.values().cloned().collect(),
-                    instances: e.instances.keys().cloned().collect(),
-                })
+                .map(|(key, e)| event_snapshot(key, e))
                 .collect()
         };
-        for event in &mut events {
-            event.payload_hash = schema_hash(&event.payload_schema);
-        }
-        events
+        with_event_hashes(events)
+    }
+
+    /// The live event contracts of `type_name`, sorted by version: a range over the sorted map.
+    pub fn events_of(&self, type_name: &str) -> Vec<EventEntry> {
+        let lowest = EventKey {
+            type_name: type_name.to_string(),
+            payload_version: 0,
+        };
+        let events = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .events
+                .range(lowest..)
+                .take_while(|(key, _)| key.type_name == type_name)
+                .map(|(key, e)| event_snapshot(key, e))
+                .collect()
+        };
+        with_event_hashes(events)
     }
 }
 
@@ -1586,8 +1463,8 @@ fn snapshot_of(key: &ContractKey, c: &ContractEntry) -> Contract {
             Kind::Command => ContractKind::Command,
             Kind::Query => ContractKind::Query,
         },
-        payload_schema: c.payload_schema.clone(),
-        response_schema: c.response_schema.clone(),
+        payload_schema: Arc::clone(&c.payload_schema),
+        response_schema: Arc::clone(&c.response_schema),
         payload_hash: String::new(),
         response_hash: String::new(),
         services: c.instances.values().cloned().collect(),
@@ -1595,28 +1472,27 @@ fn snapshot_of(key: &ContractKey, c: &ContractEntry) -> Contract {
     }
 }
 
+fn event_snapshot(key: &EventKey, e: &EventRecord) -> EventEntry {
+    EventEntry {
+        key: key.clone(),
+        payload_schema: Arc::clone(&e.payload_schema),
+        payload_hash: String::new(),
+        services: e.instances.values().cloned().collect(),
+        instances: e.instances.keys().cloned().collect(),
+    }
+}
+
+fn with_event_hashes(mut events: Vec<EventEntry>) -> Vec<EventEntry> {
+    for event in &mut events {
+        event.payload_hash = schema_hash(&event.payload_schema);
+    }
+    events
+}
+
 fn with_hashes(mut contract: Contract) -> Contract {
     contract.payload_hash = schema_hash(&contract.payload_schema);
     contract.response_hash = schema_hash(&contract.response_schema);
     contract
-}
-
-/// The instances of `svc` that are routing targets (registered with at least one type), sorted.
-fn candidates_of(
-    svc: &ServiceEntry,
-    instances: &HashMap<InstanceId, InstanceEntry>,
-) -> Vec<Candidate> {
-    svc.instances
-        .iter()
-        .filter_map(|id| {
-            let entry = instances.get(id).filter(|e| !e.types.is_empty())?;
-            Some(Candidate {
-                id: id.clone(),
-                load_factor: entry.placement.load_factor,
-                tags: entry.placement.tags.clone(),
-            })
-        })
-        .collect()
 }
 
 /// The instances serving `contract` (a contract's instance set is exact: an instance registered
@@ -1661,7 +1537,7 @@ fn candidates_pool(mut candidates: Vec<Candidate>, rr: &mut usize) -> (Vec<Candi
 }
 
 /// The plain round-robin choice from a target (the ring instance, or one candidate): the choice
-/// [`Registry::pick`] and [`Registry::pick_for`] share for callers without load information.
+/// [`Registry::pick_for`] makes for callers without load information.
 fn choose_plain(target: Target) -> InstanceId {
     match target {
         Target::Keyed(id) => id,
@@ -1723,7 +1599,12 @@ mod tests {
             .unwrap();
         let n = 20_000;
         let b = (0..n)
-            .filter(|i| r.pick(&D, "t.X", &format!("order-{i}")).unwrap().1 == "b")
+            .filter(|i| {
+                r.pick_for(&D, "t.X", 1, 1, &format!("order-{i}"))
+                    .unwrap()
+                    .1
+                    == "b"
+            })
             .count();
         let share = b as f64 / n as f64;
         assert!(
@@ -1747,8 +1628,8 @@ mod tests {
         for i in 0..2_000 {
             let key = format!("k{i}");
             assert_eq!(
-                one.pick(&D, "t.X", &key).unwrap(),
-                two.pick(&D, "t.X", &key).unwrap(),
+                one.pick_for(&D, "t.X", 1, 1, &key).unwrap(),
+                two.pick_for(&D, "t.X", 1, 1, &key).unwrap(),
                 "{key}"
             );
         }
@@ -1774,7 +1655,7 @@ mod tests {
                 candidates,
                 rotation,
             },
-        ) = r.pick_target(&D, "t.X", "").unwrap()
+        ) = r.pick_target_for(&D, "t.X", 1, 1, "").unwrap()
         else {
             panic!("expected candidates");
         };
@@ -1783,20 +1664,21 @@ mod tests {
         assert_eq!(ids, ["a", "b"]);
         assert_eq!(candidates[0].load_factor, 100);
         assert_eq!(candidates[1].tags["zone"], "z1");
-        let (_, Target::Candidates { rotation: next, .. }) = r.pick_target(&D, "t.X", "").unwrap()
+        let (_, Target::Candidates { rotation: next, .. }) =
+            r.pick_target_for(&D, "t.X", 1, 1, "").unwrap()
         else {
             panic!("expected candidates");
         };
         assert_eq!(next, rotation.wrapping_add(1));
         // Keyed commands get one ring target; queries ignore the key.
         assert!(matches!(
-            r.pick_target(&D, "t.X", "k").unwrap().1,
+            r.pick_target_for(&D, "t.X", 1, 1, "k").unwrap().1,
             Target::Keyed(_)
         ));
         r.register_with(&D, "q", "svc2", &[], &s(&["q.Y"]), placed(100, &[]))
             .unwrap();
         assert!(matches!(
-            r.pick_target(&D, "q.Y", "k").unwrap().1,
+            r.pick_target_for(&D, "q.Y", 1, 1, "k").unwrap().1,
             Target::Candidates { .. }
         ));
         assert_eq!(
@@ -1822,13 +1704,15 @@ mod tests {
         two_instances(&r, &["t.Cmd"]);
         r.register(&D, "b", "svc", &[], &[]).unwrap();
         for key in 0..200 {
-            let (_, id) = r.pick(&D, "t.Cmd", &format!("key-{key}")).unwrap();
+            let (_, id) = r
+                .pick_for(&D, "t.Cmd", 1, 1, &format!("key-{key}"))
+                .unwrap();
             assert_eq!(
                 id, "a",
                 "keyed command {key} went to the stopping instance b"
             );
         }
-        let (_, target) = r.pick_target(&D, "t.Cmd", "").unwrap();
+        let (_, target) = r.pick_target_for(&D, "t.Cmd", 1, 1, "").unwrap();
         let Target::Candidates { candidates, .. } = target else {
             panic!("expected candidates");
         };
@@ -1836,24 +1720,27 @@ mod tests {
         assert_eq!(ids, ["a"]);
         r.register(&D, "a", "svc", &[], &[]).unwrap();
         assert!(
-            r.pick(&D, "t.Cmd", "").is_err(),
+            r.pick_for(&D, "t.Cmd", 1, 1, "").is_err(),
             "no instance left to route to"
         );
     }
 
     #[test]
     fn pick_unknown_type_is_unknown_type() {
-        assert_eq!(reg().pick(&D, "nope", ""), Err(PickError::UnknownType));
+        assert_eq!(
+            reg().pick_for(&D, "nope", 1, 1, ""),
+            Err(PickError::UnknownType)
+        );
     }
 
     #[test]
     fn command_with_key_is_sticky_across_many_picks() {
         let r = reg();
         two_instances(&r, &["t.X"]);
-        let first = r.pick(&D, "t.X", "k1").unwrap();
+        let first = r.pick_for(&D, "t.X", 1, 1, "k1").unwrap();
         assert_eq!(first.0, Kind::Command);
         for _ in 0..50 {
-            assert_eq!(r.pick(&D, "t.X", "k1").unwrap(), first);
+            assert_eq!(r.pick_for(&D, "t.X", 1, 1, "k1").unwrap(), first);
         }
     }
 
@@ -1864,7 +1751,12 @@ mod tests {
         let mut a = 0;
         let mut b = 0;
         for i in 0..1000 {
-            match r.pick(&D, "t.X", &format!("key-{i}")).unwrap().1.as_str() {
+            match r
+                .pick_for(&D, "t.X", 1, 1, &format!("key-{i}"))
+                .unwrap()
+                .1
+                .as_str()
+            {
                 "a" => a += 1,
                 _ => b += 1,
             }
@@ -1876,7 +1768,9 @@ mod tests {
     fn command_without_key_round_robins() {
         let r = reg();
         two_instances(&r, &["t.X"]);
-        let ids: Vec<_> = (0..4).map(|_| r.pick(&D, "t.X", "").unwrap().1).collect();
+        let ids: Vec<_> = (0..4)
+            .map(|_| r.pick_for(&D, "t.X", 1, 1, "").unwrap().1)
+            .collect();
         assert_eq!(ids, ["a", "b", "a", "b"]);
     }
 
@@ -1885,8 +1779,8 @@ mod tests {
         let r = reg();
         r.register(&D, "a", "svc", &[], &s(&["q.X"])).unwrap();
         r.register(&D, "b", "svc", &[], &s(&["q.X"])).unwrap();
-        let first = r.pick(&D, "q.X", "same").unwrap();
-        let second = r.pick(&D, "q.X", "same").unwrap();
+        let first = r.pick_for(&D, "q.X", 1, 1, "same").unwrap();
+        let second = r.pick_for(&D, "q.X", 1, 1, "same").unwrap();
         assert_eq!(first, (Kind::Query, "a".to_string()));
         assert_eq!(second, (Kind::Query, "b".to_string()));
     }
@@ -1905,7 +1799,7 @@ mod tests {
                 owner: "A".into()
             }
         );
-        assert_eq!(r.pick(&D, "t.Y", ""), Err(PickError::UnknownType));
+        assert_eq!(r.pick_for(&D, "t.Y", 1, 1, ""), Err(PickError::UnknownType));
         assert_eq!(r.service_of(&D, "b1"), None);
     }
 
@@ -1923,16 +1817,17 @@ mod tests {
         let now = Instant::now();
         r.register(&D, "a", "A", &s(&["t.X", "t.Y"]), &[]).unwrap();
         r.register(&D, "a", "A", &s(&["t.X"]), &[]).unwrap();
-        assert!(r.pick(&D, "t.X", "").is_ok());
+        assert!(r.pick_for(&D, "t.X", 1, 1, "").is_ok());
+        assert_eq!(r.pick_for(&D, "t.Y", 1, 1, ""), Err(PickError::UnknownType));
         assert_eq!(
-            r.pick(&D, "t.Y", ""),
-            Err(PickError::NoLiveInstance {
+            r.unserved(&D, "t.Y").1,
+            PickError::NoLiveInstance {
                 service: "A".into()
-            })
+            }
         );
         r.sweep(now + Duration::from_secs(61));
-        assert_eq!(r.pick(&D, "t.Y", ""), Err(PickError::UnknownType));
-        assert!(r.pick(&D, "t.X", "").is_ok());
+        assert_eq!(r.unserved(&D, "t.Y").1, PickError::UnknownType);
+        assert!(r.pick_for(&D, "t.X", 1, 1, "").is_ok());
     }
 
     #[test]
@@ -1941,14 +1836,15 @@ mod tests {
         r.register(&D, "a", "A", &s(&["t.X"]), &[]).unwrap();
         let t0 = Instant::now();
         assert_eq!(r.unregister(&D, "a", t0), Some("A".to_string()));
-        let no_live = Err(PickError::NoLiveInstance {
+        let no_live = PickError::NoLiveInstance {
             service: "A".into(),
-        });
-        assert_eq!(r.pick(&D, "t.X", ""), no_live);
+        };
+        assert_eq!(r.pick_for(&D, "t.X", 1, 1, ""), Err(PickError::UnknownType));
+        assert_eq!(r.unserved(&D, "t.X").1, no_live);
         assert_eq!(r.sweep(t0 + Duration::from_secs(59)), 0);
-        assert_eq!(r.pick(&D, "t.X", ""), no_live);
+        assert_eq!(r.unserved(&D, "t.X").1, no_live);
         assert_eq!(r.sweep(t0 + Duration::from_secs(61)), 1);
-        assert_eq!(r.pick(&D, "t.X", ""), Err(PickError::UnknownType));
+        assert_eq!(r.unserved(&D, "t.X").1, PickError::UnknownType);
     }
 
     /// A type kept through its owner's grace has an owner but no live handler.
@@ -1977,7 +1873,7 @@ mod tests {
         r.unregister(&D, "a", t0);
         r.register(&D, "a2", "A", &s(&["t.X"]), &[]).unwrap();
         assert_eq!(r.sweep(t0 + Duration::from_secs(61)), 0);
-        assert_eq!(r.pick(&D, "t.X", "").unwrap().1, "a2");
+        assert_eq!(r.pick_for(&D, "t.X", 1, 1, "").unwrap().1, "a2");
     }
 
     #[test]
@@ -1989,11 +1885,11 @@ mod tests {
         let keys: Vec<String> = (0..1000).map(|i| format!("k{i}")).collect();
         let before: Vec<_> = keys
             .iter()
-            .map(|k| r.pick(&D, "t.X", k).unwrap().1)
+            .map(|k| r.pick_for(&D, "t.X", 1, 1, k).unwrap().1)
             .collect();
         r.unregister(&D, "c", Instant::now());
         for (k, was) in keys.iter().zip(before) {
-            let now = r.pick(&D, "t.X", k).unwrap().1;
+            let now = r.pick_for(&D, "t.X", 1, 1, k).unwrap().1;
             if was != "c" {
                 assert_eq!(now, was, "key {k} moved");
             } else {
@@ -2107,7 +2003,7 @@ mod tests {
     }
 
     fn candidate_ids(r: &Registry, t: &str) -> (Vec<String>, usize) {
-        match r.pick_target(&D, t, "").unwrap().1 {
+        match r.pick_target_for(&D, t, 1, 1, "").unwrap().1 {
             Target::Candidates {
                 candidates,
                 rotation,
@@ -2149,7 +2045,7 @@ mod tests {
         let mut hits: BTreeMap<String, usize> = BTreeMap::new();
         for _ in 0..300 {
             *hits
-                .entry(r.pick(&D, "q.Find", "k").unwrap().1)
+                .entry(r.pick_for(&D, "q.Find", 1, 1, "k").unwrap().1)
                 .or_default() += 1;
         }
         assert_eq!(hits.values().collect::<Vec<_>>(), [&100, &100, &100]);
@@ -2172,7 +2068,11 @@ mod tests {
             err.to_string(),
             "type q.X is registered as an exclusive query type by service A"
         );
-        assert_eq!(r.pick(&D, "q.Y", ""), Err(PickError::UnknownType), "atomic");
+        assert_eq!(
+            r.pick_for(&D, "q.Y", 1, 1, ""),
+            Err(PickError::UnknownType),
+            "atomic"
+        );
         // The owner's own next instance cannot switch the type to shared either.
         assert!(matches!(
             shared(&r, "a2", "A", &["q.X"]),
@@ -2236,7 +2136,7 @@ mod tests {
             .unwrap();
         r.register(&D, "x2", "X", &s(&["c.Do"]), &s(&["q.Own"]))
             .unwrap();
-        let ScatterPool { kind, targets, .. } = r.scatter_targets(&D, "q.Find").unwrap();
+        let ScatterPool { kind, targets, .. } = r.scatter_targets_for(&D, "q.Find", 1, 1).unwrap();
         assert_eq!(kind, Kind::Query);
         let got: Vec<(&str, &str)> = targets
             .iter()
@@ -2244,38 +2144,64 @@ mod tests {
             .collect();
         assert_eq!(got, [("A", "a1"), ("B", "b1"), ("B", "b2")]);
         // An exclusive type: every instance of its owner.
-        let targets = r.scatter_targets(&D, "q.Own").unwrap().targets;
+        let targets = r.scatter_targets_for(&D, "q.Own", 1, 1).unwrap().targets;
         assert_eq!(targets.len(), 2);
         // A command reports its kind; the router rejects the mode.
-        assert_eq!(r.scatter_targets(&D, "c.Do").unwrap().kind, Kind::Command);
         assert_eq!(
-            r.scatter_targets(&D, "q.Nope").unwrap_err(),
+            r.scatter_targets_for(&D, "c.Do", 1, 1).unwrap().kind,
+            Kind::Command
+        );
+        assert_eq!(
+            r.scatter_targets_for(&D, "q.Nope", 1, 1).unwrap_err(),
             PickError::UnknownType
         );
         // An instance without types (stopping) is no target.
         r.register(&D, "b2", "B", &[], &[]).unwrap();
-        assert_eq!(r.scatter_targets(&D, "q.Find").unwrap().targets.len(), 2);
+        assert_eq!(
+            r.scatter_targets_for(&D, "q.Find", 1, 1)
+                .unwrap()
+                .targets
+                .len(),
+            2
+        );
     }
 
     /// A rolling deploy of B adds the shared "q.New": b1 (old) does not list it, b2 does. A
-    /// gather asks only b2 (b1 would answer NO_HANDLER); a point query keeps every instance of
-    /// the owner (the homogeneity assumption of unary routing).
+    /// gather, a stream and a point query all go to b2 only (b1 would answer NO_HANDLER).
     #[test]
     fn scatter_targets_are_only_the_instances_that_list_the_type() {
         let r = reg();
         shared(&r, "b1", "B", &["q.Find"]).unwrap();
         shared(&r, "b2", "B", &["q.Find", "q.New"]).unwrap();
-        let targets = r.scatter_targets(&D, "q.New").unwrap().targets;
+        let targets = r.scatter_targets_for(&D, "q.New", 1, 1).unwrap().targets;
         let ids: Vec<&str> = targets.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["b2"]);
-        assert_eq!(r.scatter_targets(&D, "q.Find").unwrap().targets.len(), 2);
-        assert_eq!(candidate_ids(&r, "q.New").0, ["b1", "b2"]);
+        assert_eq!(
+            r.scatter_targets_for(&D, "q.Find", 1, 1)
+                .unwrap()
+                .targets
+                .len(),
+            2
+        );
+        assert_eq!(candidate_ids(&r, "q.New").0, ["b2"]);
         // An exclusive type: the same rule.
         r.register(&D, "x1", "X", &[], &s(&["q.Own"])).unwrap();
         r.register(&D, "x2", "X", &[], &s(&["q.Own", "q.Other"]))
             .unwrap();
-        assert_eq!(r.scatter_targets(&D, "q.Own").unwrap().targets.len(), 2);
-        assert_eq!(r.scatter_targets(&D, "q.Other").unwrap().targets.len(), 1);
+        assert_eq!(
+            r.scatter_targets_for(&D, "q.Own", 1, 1)
+                .unwrap()
+                .targets
+                .len(),
+            2
+        );
+        assert_eq!(
+            r.scatter_targets_for(&D, "q.Other", 1, 1)
+                .unwrap()
+                .targets
+                .len(),
+            1
+        );
     }
 
     /// A streaming query goes to one instance chosen like a point query, but only among the
@@ -2297,18 +2223,20 @@ mod tests {
         .unwrap();
         r.register(&D, "x2", "X", &[], &s(&["q.Own", "q.Other"]))
             .unwrap();
-        let pool = r.stream_candidates(&D, "q.Find").unwrap();
+        let pool = r.stream_candidates_for(&D, "q.Find", 1, 1).unwrap();
         assert_eq!(pool.kind, Kind::Query);
         let ids: Vec<&str> = pool.candidates.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["a1", "b1", "b2"], "every owner, sorted by id");
         let (first, second) = (
             pool.rotation,
-            r.stream_candidates(&D, "q.Find").unwrap().rotation,
+            r.stream_candidates_for(&D, "q.Find", 1, 1)
+                .unwrap()
+                .rotation,
         );
         assert_eq!(second, first + 1, "one rotation per shared type");
         // A rolling deploy: only b2 lists q.New.
         let ids: Vec<String> = r
-            .stream_candidates(&D, "q.New")
+            .stream_candidates_for(&D, "q.New", 1, 1)
             .unwrap()
             .candidates
             .into_iter()
@@ -2316,16 +2244,19 @@ mod tests {
             .collect();
         assert_eq!(ids, ["b2"]);
         // An exclusive type: the owner's instances that list it, with the placement.
-        let pool = r.stream_candidates(&D, "q.Own").unwrap();
+        let pool = r.stream_candidates_for(&D, "q.Own", 1, 1).unwrap();
         assert_eq!(pool.candidates.len(), 2);
         assert_eq!(pool.candidates[0].load_factor, 300);
         assert_eq!(
-            r.stream_candidates(&D, "q.Other").unwrap().candidates.len(),
+            r.stream_candidates_for(&D, "q.Other", 1, 1)
+                .unwrap()
+                .candidates
+                .len(),
             1
         );
         let (first, second) = (
-            r.stream_candidates(&D, "q.Own").unwrap().rotation,
-            r.stream_candidates(&D, "q.Own").unwrap().rotation,
+            r.stream_candidates_for(&D, "q.Own", 1, 1).unwrap().rotation,
+            r.stream_candidates_for(&D, "q.Own", 1, 1).unwrap().rotation,
         );
         assert_eq!(
             second,
@@ -2333,9 +2264,12 @@ mod tests {
             "an exclusive type uses its service's rotation"
         );
         // A command reports its kind; the router rejects the mode.
-        assert_eq!(r.stream_candidates(&D, "c.Do").unwrap().kind, Kind::Command);
         assert_eq!(
-            r.stream_candidates(&D, "q.Nope").unwrap_err(),
+            r.stream_candidates_for(&D, "c.Do", 1, 1).unwrap().kind,
+            Kind::Command
+        );
+        assert_eq!(
+            r.stream_candidates_for(&D, "q.Nope", 1, 1).unwrap_err(),
             PickError::UnknownType
         );
         // An instance without types (stopping) is no candidate; an owner without one is
@@ -2343,7 +2277,11 @@ mod tests {
         r.register(&D, "x1", "X", &[], &[]).unwrap();
         r.register(&D, "x2", "X", &[], &[]).unwrap();
         assert_eq!(
-            r.stream_candidates(&D, "q.Own").unwrap_err(),
+            r.stream_candidates_for(&D, "q.Own", 1, 1).unwrap_err(),
+            PickError::UnknownType
+        );
+        assert_eq!(
+            r.unserved(&D, "q.Own").1,
             PickError::NoLiveInstance {
                 service: "X".into()
             }
@@ -2368,13 +2306,17 @@ mod tests {
         assert!(r.register(&D, "c1", "C", &[], &s(&["q.Find"])).is_err());
         r.unregister(&D, "b1", t0);
         assert_eq!(
-            r.pick(&D, "q.Find", ""),
-            Err(PickError::NoLiveInstance {
+            r.pick_for(&D, "q.Find", 1, 1, ""),
+            Err(PickError::UnknownType)
+        );
+        assert_eq!(
+            r.unserved(&D, "q.Find").1,
+            PickError::NoLiveInstance {
                 service: "B".into()
-            })
+            }
         );
         assert_eq!(r.sweep(t0 + Duration::from_secs(61)), 1);
-        assert_eq!(r.pick(&D, "q.Find", ""), Err(PickError::UnknownType));
+        assert_eq!(r.unserved(&D, "q.Find").1, PickError::UnknownType);
     }
 
     #[test]
@@ -2459,9 +2401,9 @@ mod tests {
             assert_eq!(r.service_of(&D, "a"), None, "nothing changed");
         }
         subs(&r, "a", "A", &["q.W"], &["q.S"], &["q.W", "q.S", "q.W"]).unwrap();
-        assert!(r.is_subscription_type(&D, "q.W"));
-        assert!(r.is_subscription_type(&D, "q.S"));
-        assert!(!r.is_subscription_type(&D, "q.Nope"));
+        assert!(r.is_subscription_type_for(&D, "q.W", 1, 1));
+        assert!(r.is_subscription_type_for(&D, "q.S", 1, 1));
+        assert!(!r.is_subscription_type_for(&D, "q.Nope", 1, 1));
     }
 
     #[test]
@@ -2488,34 +2430,40 @@ mod tests {
                 owner_subscription: false,
             }
         );
-        assert!(!r.is_subscription_type(&D, "q.Find"));
+        assert!(!r.is_subscription_type_for(&D, "q.Find", 1, 1));
         // Agreeing registrants are accepted, and a re-register keeps the type.
         subs(&r, "c1", "C", &[], &["q.W"], &["q.W"]).unwrap();
         subs(&r, "a1", "A", &[], &["q.W"], &["q.W"]).unwrap();
-        assert!(r.is_subscription_type(&D, "q.W"));
-        assert_eq!(r.scatter_targets(&D, "q.W").unwrap().targets.len(), 2);
+        assert!(r.is_subscription_type_for(&D, "q.W", 1, 1));
+        assert_eq!(
+            r.scatter_targets_for(&D, "q.W", 1, 1)
+                .unwrap()
+                .targets
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn a_subscription_type_is_kept_while_owned_and_forgotten_with_its_last_owner() {
         let r = reg();
         subs(&r, "a1", "A", &["q.W"], &[], &["q.W"]).unwrap();
+        assert!(r.is_subscription_type_for(&D, "q.W", 1, 1));
         let t0 = Instant::now();
         // An empty Register (a graceful stop) and the last instance leaving keep the owner
-        // within its grace, with its declaration: a disagreeing registrant still conflicts.
+        // within its grace, with its declaration: a disagreeing registrant still conflicts. No
+        // contract is live meanwhile.
         r.register(&D, "a1", "A", &[], &[]).unwrap();
-        assert!(r.is_subscription_type(&D, "q.W"));
+        assert!(!r.is_subscription_type_for(&D, "q.W", 1, 1));
         r.unregister(&D, "a1", t0);
-        assert!(r.is_subscription_type(&D, "q.W"));
         assert!(matches!(
             r.register(&D, "a2", "A", &[], &s(&["q.W"])),
             Err(RegisterError::SubscriptionConflict { .. })
         ));
         // Swept: the type is unknown again, and a new registrant chooses.
         assert_eq!(r.sweep(t0 + Duration::from_secs(61)), 1);
-        assert!(!r.is_subscription_type(&D, "q.W"));
         r.register(&D, "a2", "A", &[], &s(&["q.W"])).unwrap();
-        assert!(!r.is_subscription_type(&D, "q.W"));
+        assert!(!r.is_subscription_type_for(&D, "q.W", 1, 1));
     }
 
     #[test]
@@ -2537,10 +2485,22 @@ mod tests {
     fn the_pools_carry_the_subscription_flag() {
         let r = reg();
         subs(&r, "a1", "A", &[], &["q.W", "q.Find"], &["q.W"]).unwrap();
-        assert!(r.scatter_targets(&D, "q.W").unwrap().subscription);
-        assert!(!r.scatter_targets(&D, "q.Find").unwrap().subscription);
-        assert!(r.stream_candidates(&D, "q.W").unwrap().subscription);
-        assert!(!r.stream_candidates(&D, "q.Find").unwrap().subscription);
+        assert!(r.scatter_targets_for(&D, "q.W", 1, 1).unwrap().subscription);
+        assert!(
+            !r.scatter_targets_for(&D, "q.Find", 1, 1)
+                .unwrap()
+                .subscription
+        );
+        assert!(
+            r.stream_candidates_for(&D, "q.W", 1, 1)
+                .unwrap()
+                .subscription
+        );
+        assert!(
+            !r.stream_candidates_for(&D, "q.Find", 1, 1)
+                .unwrap()
+                .subscription
+        );
     }
 
     // ------------------------------------------------------------------------------------
@@ -2556,8 +2516,8 @@ mod tests {
             kind: Kind::Command,
             shared: false,
             subscription: false,
-            payload_schema: payload.to_string(),
-            response_schema: response.to_string(),
+            payload_schema: payload.into(),
+            response_schema: response.into(),
         }
     }
 
@@ -2783,7 +2743,7 @@ mod tests {
         // (1,1) with empty schemas.
         reg_contracts(&r, "a", "orders", &["orders.PlaceOrder"], vec![], false).unwrap();
         assert!(
-            r.pick(&D, "orders.PlaceOrder", "k").is_ok(),
+            r.pick_for(&D, "orders.PlaceOrder", 1, 1, "k").is_ok(),
             "name-only routing"
         );
         let contract = &r.catalog()[0];
@@ -2791,7 +2751,7 @@ mod tests {
             (contract.key.payload_version, contract.key.response_version),
             (1, 1)
         );
-        assert_eq!(contract.payload_schema, "");
+        assert_eq!(&*contract.payload_schema, "");
     }
 
     #[test]
@@ -2890,6 +2850,94 @@ mod tests {
     }
 
     #[test]
+    fn only_an_exclusive_command_contract_has_a_ring() {
+        let r = reg();
+        let mut types = RegisteredTypes {
+            command_types: s(&["c.Do"]),
+            query_types: s(&["q.Own"]),
+            shared_query_types: s(&["q.Find"]),
+            ..RegisteredTypes::default()
+        };
+        types.contracts = vec![
+            contract("c.Do", 1, 1, "{}", "{}"),
+            RegisteredContract {
+                kind: Kind::Query,
+                ..contract("q.Own", 1, 1, "{}", "{}")
+            },
+            RegisteredContract {
+                kind: Kind::Query,
+                shared: true,
+                ..contract("q.Find", 1, 1, "{}", "{}")
+            },
+        ];
+        r.register_contracts(&D, "a", "A", &types, Placement::default(), true)
+            .unwrap();
+        let inner = r.inner.lock().unwrap();
+        let points = |t: &str| {
+            let key = ContractKey {
+                type_name: t.into(),
+                payload_version: 1,
+                response_version: 1,
+            };
+            inner.contracts[&key].ring.points.len()
+        };
+        assert_eq!(points("c.Do"), vnodes_for(100));
+        assert_eq!(points("q.Own"), 0);
+        assert_eq!(points("q.Find"), 0);
+        drop(inner);
+        // A keyed command still finds its instance; a keyed query ignores the key.
+        assert_eq!(r.pick_for(&D, "c.Do", 1, 1, "k").unwrap().1, "a");
+        assert_eq!(r.pick_for(&D, "q.Own", 1, 1, "k").unwrap().1, "a");
+        // Leaving takes the instance off the ring with the contract.
+        r.unregister(&D, "a", Instant::now());
+        assert!(r.inner.lock().unwrap().contracts.is_empty());
+    }
+
+    #[test]
+    fn the_contracts_and_events_of_one_type_are_a_range_of_the_catalogue() {
+        let r = reg();
+        let types =
+            |commands: &[&str], contracts: Vec<RegisteredContract>, v: u32| RegisteredTypes {
+                command_types: s(commands),
+                contracts,
+                events: vec![event("orders.Placed", v, "{}")],
+                ..RegisteredTypes::default()
+            };
+        for (id, v) in [("a", 1), ("b", 2)] {
+            r.register_contracts(
+                &D,
+                id,
+                "A",
+                &types(
+                    &["orders.Place", "orders.PlaceAll"],
+                    vec![
+                        contract("orders.Place", v, 1, "{}", "{}"),
+                        contract("orders.PlaceAll", 1, 1, "{}", "{}"),
+                    ],
+                    v,
+                ),
+                Placement::default(),
+                true,
+            )
+            .unwrap();
+        }
+        let one = r.catalog_of("orders.Place");
+        let versions: Vec<_> = one.iter().map(|c| c.key.payload_version).collect();
+        assert_eq!(
+            versions,
+            [1, 2],
+            "a longer name sharing the prefix is not it"
+        );
+        assert_eq!(one[0].payload_hash, schema_hash("{}"));
+        assert!(r.contracts_of("orders.Place")[0].payload_hash.is_empty());
+        assert!(r.catalog_of("orders.Nope").is_empty());
+        let events = r.events_of("orders.Placed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload_hash, schema_hash("{}"));
+        assert!(r.events_of("orders.Other").is_empty());
+    }
+
+    #[test]
     fn the_last_instance_strips_the_contract_and_the_number_is_reused() {
         let r = reg();
         let c11 = || contract("orders.PlaceOrder", 1, 1, r#"{"v":1}"#, r#"{"r":1}"#);
@@ -2930,7 +2978,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(r.catalog()[0].payload_schema, r#"{"v":9}"#);
+        assert_eq!(&*r.catalog()[0].payload_schema, r#"{"v":9}"#);
     }
 
     #[test]
@@ -3008,7 +3056,7 @@ mod tests {
         let query = &cat[0];
         assert_eq!(query.key.type_name, "orders.FindOrder");
         assert_eq!(query.kind, ContractKind::Query);
-        assert_eq!(query.payload_schema, r#"{"q":1}"#);
+        assert_eq!(&*query.payload_schema, r#"{"q":1}"#);
         assert_eq!(query.instances, BTreeSet::from(["b".to_string()]));
         let command = &cat[1];
         assert_eq!(command.key.type_name, "orders.PlaceOrder");
@@ -3041,7 +3089,7 @@ mod tests {
             response_version: rv,
         };
         let one = r.contract(&key(1, 1)).expect("live");
-        assert_eq!(one.payload_schema, r#"{"v":1}"#);
+        assert_eq!(&*one.payload_schema, r#"{"v":1}"#);
         assert_eq!(one.instances, BTreeSet::from(["a".to_string()]));
         assert!(one.payload_hash.is_empty() && one.response_hash.is_empty());
         assert!(r.contract(&key(2, 1)).is_none());
@@ -3074,7 +3122,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(r.is_subscription_type(&D, "q.W"));
+        assert!(r.is_subscription_type_for(&D, "q.W", 1, 1));
         assert!(r.is_subscription_type_for(&D, "q.W", 1, 1));
         assert!(
             !r.is_subscription_type_for(&D, "q.W", 2, 2),
@@ -3130,7 +3178,7 @@ mod tests {
                 type_name: t.to_string(),
                 payload_version: pv,
             },
-            payload_schema: payload.to_string(),
+            payload_schema: payload.into(),
         }
     }
 
@@ -3170,7 +3218,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].key.type_name, "orders.OrderPlaced");
         assert_eq!(events[0].key.payload_version, 2);
-        assert_eq!(events[0].payload_schema, r#"{"orderId":"string"}"#);
+        assert_eq!(&*events[0].payload_schema, r#"{"orderId":"string"}"#);
         assert_eq!(events[0].services, BTreeSet::from(["orders".to_string()]));
         assert_eq!(
             events[0].instances,

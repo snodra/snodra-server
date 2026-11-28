@@ -377,11 +377,10 @@ async fn api_catalog_type(State(s): State<HttpState>, Path(type_name): Path<Stri
             "the catalogue is off on this hub (SNODRA_SERVER_CATALOG=off)",
         );
     }
-    let mut contracts = s.registry.catalog();
-    contracts.retain(|c| c.key.type_name == type_name);
-    let mut events = s.registry.events();
-    events.retain(|e| e.key.type_name == type_name);
-    let view = CatalogView::of(&contracts, &events);
+    let view = CatalogView::of(
+        &s.registry.catalog_of(&type_name),
+        &s.registry.events_of(&type_name),
+    );
     if view.is_empty() {
         return error_json(
             StatusCode::NOT_FOUND,

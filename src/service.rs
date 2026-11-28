@@ -12,6 +12,7 @@
 //! [`Sessions::remove_if_then`], so only the stream that currently owns an instance id can change
 //! its registration.
 
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -147,25 +148,21 @@ pub fn reevaluate_sessions(
     closed
 }
 
-/// Every type a `Register` handles: the types its contracts name plus the types it lists as
-/// commands, queries and shared queries, once each. The access check judges all of them, so a type
-/// listed without a contract, or a contract for an unlisted type, is judged before the registry
-/// refuses it.
-fn handled_types(reg: &Register) -> Vec<String> {
-    let mut types: Vec<String> = Vec::new();
-    for t in reg
-        .contracts
-        .iter()
-        .map(|c| &c.r#type)
+/// Every type a `Register` handles, once each: the types it lists as commands, queries and shared
+/// queries, plus, with the catalogue on, the types its contracts name. The access check judges all
+/// of them, so a type listed without a contract, or a contract for an unlisted type, is judged
+/// before the registry refuses it. With the catalogue off the contracts are ignored, so a type
+/// only a contract names is not handled.
+fn handled_types(catalog: bool, reg: &Register) -> Vec<String> {
+    let contracted = reg.contracts.iter().filter(|_| catalog).map(|c| &c.r#type);
+    let mut seen: HashSet<&String> = HashSet::new();
+    contracted
         .chain(&reg.command_types)
         .chain(&reg.query_types)
         .chain(&reg.shared_query_types)
-    {
-        if !types.contains(t) {
-            types.push(t.clone());
-        }
-    }
-    types
+        .filter(|t| seen.insert(t))
+        .cloned()
+        .collect()
 }
 
 /// Why a schema document was refused, without the document: the reason and the versions (a
@@ -221,8 +218,8 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
             kind,
             shared: c.shared,
             subscription: c.subscription,
-            payload_schema,
-            response_schema,
+            payload_schema: payload_schema.into(),
+            response_schema: response_schema.into(),
         });
     }
     let mut events = Vec::with_capacity(reg.event_contracts.len());
@@ -239,7 +236,7 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
                 type_name: e.r#type.clone(),
                 payload_version: e.payload_version,
             },
-            payload_schema,
+            payload_schema: payload_schema.into(),
         });
     }
     Ok(RegisteredTypes {
@@ -406,7 +403,7 @@ impl StreamCtx {
                     &self.context,
                     &reg.instance_id,
                     token,
-                    handled_types(reg),
+                    handled_types(self.config.catalog, reg),
                 );
                 // Never log `reg` itself (it may carry credentials) or the schemas.
                 info!(
@@ -610,7 +607,7 @@ async fn run_stream(
     // before any session state exists. Like the client version, the permits and the placement,
     // the credentials are read from the first Register only; a later one cannot change who the
     // session is.
-    let mut handled = handled_types(&first);
+    let mut handled = handled_types(ctx.config.catalog, &first);
     // A rotated signing key is fetched before the credentials are judged.
     ctx.auth.prepare(first.credentials.as_ref()).await;
     let admission = ctx.auth.admit_peer(
@@ -791,9 +788,11 @@ async fn run_stream(
                     }
                 };
                 // A re-register may add types: they are judged against the current ACL too.
-                let denials =
-                    ctx.auth
-                        .recheck(principal.as_deref(), &service, &handled_types(&reg));
+                let denials = ctx.auth.recheck(
+                    principal.as_deref(),
+                    &service,
+                    &handled_types(ctx.config.catalog, &reg),
+                );
                 if let Some(first) = denials.first() {
                     if ctx.auth.mode() == AuthMode::Enforce {
                         ctx.auth.report(
@@ -819,15 +818,17 @@ async fn run_stream(
                         // The same late judgement as after the first `Register`: a reload may
                         // have overtaken the check above (the recorded types it judged were the
                         // previous ones).
-                        if let Some(status) =
-                            ctx.judge_again(principal.as_deref(), &service, &handled_types(&reg))
-                        {
+                        if let Some(status) = ctx.judge_again(
+                            principal.as_deref(),
+                            &service,
+                            &handled_types(ctx.config.catalog, &reg),
+                        ) {
                             if let Some(tx) = out.upgrade() {
                                 let _ = tx.try_send(Err(status));
                             }
                             break;
                         }
-                        handled = handled_types(&reg);
+                        handled = handled_types(ctx.config.catalog, &reg);
                         // No types left: a graceful stop. Its queue goes to other instances.
                         if reg.command_types.is_empty()
                             && reg.query_types.is_empty()
@@ -1236,7 +1237,7 @@ mod tests {
             ..first.clone()
         };
         assert!(
-            auth.recheck(Some(&principal), "orders", &handled_types(&second))
+            auth.recheck(Some(&principal), "orders", &handled_types(true, &second))
                 .is_empty(),
             "allowed by the ACL as it is"
         );
@@ -1254,7 +1255,7 @@ mod tests {
         ));
         // Step 4: the late judgement sees what the reload could not.
         let status = ctx
-            .judge_again(Some(&principal), "orders", &handled_types(&second))
+            .judge_again(Some(&principal), "orders", &handled_types(true, &second))
             .expect("the registration is no longer allowed");
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
         assert!(
@@ -1272,7 +1273,7 @@ mod tests {
         );
         // And what the ACL allows is not judged at all.
         assert!(
-            ctx.judge_again(Some(&principal), "orders", &handled_types(&first))
+            ctx.judge_again(Some(&principal), "orders", &handled_types(true, &first))
                 .is_none()
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1334,7 +1335,7 @@ mod tests {
             vec![command_contract("orders.Place")],
             vec![],
         );
-        assert_eq!(handled_types(&reg), ["orders.Place"]);
+        assert_eq!(handled_types(true, &reg), ["orders.Place"]);
         // A listed type with no contract is still judged (once), then refused by the registry; a
         // contract for an unlisted type is judged too.
         let mixed = Register {
@@ -1346,8 +1347,13 @@ mod tests {
             ..Register::default()
         };
         assert_eq!(
-            handled_types(&mixed),
+            handled_types(true, &mixed),
             ["orders.Place", "orders.Ship", "orders.Cancel"]
+        );
+        // With the catalogue off the contracts are ignored: only the lists count.
+        assert_eq!(
+            handled_types(false, &mixed),
+            ["orders.Place", "orders.Cancel"]
         );
     }
 
@@ -1378,8 +1384,8 @@ mod tests {
             (cat[0].key.payload_version, cat[0].key.response_version),
             (1, 1)
         );
-        assert_eq!(cat[0].payload_schema, r#"{"v":1}"#);
-        assert_eq!(cat[0].response_schema, r#"{"r":1}"#);
+        assert_eq!(&*cat[0].payload_schema, r#"{"v":1}"#);
+        assert_eq!(&*cat[0].response_schema, r#"{"r":1}"#);
         assert_eq!(cat[0].instances.len(), 1);
         assert!(cat[0].instances.contains("i1"));
     }
@@ -1583,7 +1589,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].key.type_name, "orders.OrderPlaced");
         assert_eq!(events[0].key.payload_version, 2);
-        assert_eq!(events[0].payload_schema, r#"{"orderId":"string"}"#);
+        assert_eq!(&*events[0].payload_schema, r#"{"orderId":"string"}"#);
         assert!(events[0].instances.contains("i1"));
         // The last consumer strips it.
         registry.unregister(&ctx.context, "i1", Instant::now());
@@ -1626,7 +1632,7 @@ mod tests {
                 (
                     c.key.type_name.clone(),
                     c.key.payload_version,
-                    c.payload_schema.clone(),
+                    c.payload_schema.to_string(),
                 )
             })
             .collect();
