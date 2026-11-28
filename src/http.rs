@@ -29,6 +29,7 @@ use tokio_stream::wrappers::WatchStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{self, Authorizer, ControlRight, Secret};
+use crate::catalog_api::CatalogView;
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::control::{
@@ -148,6 +149,8 @@ pub fn app(state: HttpState) -> axum::Router {
             .route("/api/v1/topology", get(api_topology))
             .route("/api/v1/types", get(api_types))
             .route("/api/v1/graph", get(api_graph))
+            .route("/api/v1/catalog", get(api_catalog))
+            .route("/api/v1/catalog/{type_name}", get(api_catalog_type))
             .route("/api/v1/settings", get(api_settings))
             .route("/api/v1/version", get(api_version))
             .route("/api/v1/processors", get(api_processors))
@@ -356,6 +359,20 @@ async fn api_types(State(s): State<HttpState>) -> Response {
 async fn api_graph(State(s): State<HttpState>) -> Response {
     let (t, e) = (s.topology(), s.edges());
     fresh_json(api::graph(&t, &e))
+}
+
+/// The live schema catalogue: every command, query and event contract.
+async fn api_catalog(State(s): State<HttpState>) -> Response {
+    fresh_json(CatalogView::of(&s.registry.catalog(), &s.registry.events()))
+}
+
+/// The live contracts and event entries of one type; 404 when it has none.
+async fn api_catalog_type(State(s): State<HttpState>, Path(type_name): Path<String>) -> Response {
+    let view = CatalogView::of(&s.registry.catalog(), &s.registry.events()).only(&type_name);
+    if view.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    fresh_json(view)
 }
 
 async fn api_settings(State(s): State<HttpState>) -> Response {
@@ -1585,6 +1602,162 @@ mod tests {
             ("outcome", "ok"),
         ] {
             assert_eq!(lines[0].field(field), Some(value), "{field}");
+        }
+    }
+
+    fn register_catalogue(s: &HttpState) {
+        use crate::catalog::{ContractKey, EventKey};
+        use crate::registry::{
+            Kind, Placement, RegisteredContract, RegisteredEvent, RegisteredTypes,
+        };
+        let contract = |t: &str, pv: u32, rv: u32, kind: Kind| RegisteredContract {
+            key: ContractKey {
+                type_name: t.into(),
+                payload_version: pv,
+                response_version: rv,
+            },
+            kind,
+            shared: false,
+            subscription: false,
+            payload_schema: r#"{"properties":{"id":{"type":"string"}},"type":"object"}"#.into(),
+            response_schema: r#"{"type":"object"}"#.into(),
+        };
+        let ctx = ContextId::default();
+        let types = RegisteredTypes {
+            command_types: vec!["orders.PlaceOrder".into()],
+            query_types: vec!["orders.GetOrder".into()],
+            contracts: vec![
+                contract("orders.PlaceOrder", 1, 1, Kind::Command),
+                contract("orders.GetOrder", 1, 1, Kind::Query),
+            ],
+            ..RegisteredTypes::default()
+        };
+        s.registry
+            .register_contracts(&ctx, "o-1", "orders", &types, Placement::default(), true)
+            .unwrap();
+        let types = RegisteredTypes {
+            events: vec![RegisteredEvent {
+                key: EventKey {
+                    type_name: "orders.PlaceOrder".into(),
+                    payload_version: 3,
+                },
+                payload_schema: r#"{"type":"object"}"#.into(),
+            }],
+            ..RegisteredTypes::default()
+        };
+        s.registry
+            .register_contracts(&ctx, "a-1", "audit", &types, Placement::default(), true)
+            .unwrap();
+    }
+
+    async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(request).await.unwrap();
+        let status = r.status();
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn the_catalog_api_lists_contracts_and_events() {
+        let s = state();
+        let app = app(s.clone());
+        let (status, json) = get_json(&app, "/api/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json, serde_json::json!({"entries": [], "events": []}));
+
+        register_catalogue(&s);
+        let (status, json) = get_json(&app, "/api/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["type"], "orders.GetOrder");
+        assert_eq!(entries[0]["kind"], "query");
+        assert_eq!(entries[1]["type"], "orders.PlaceOrder");
+        assert_eq!(entries[1]["kind"], "command");
+        assert_eq!(entries[1]["services"], serde_json::json!(["orders"]));
+        assert_eq!(entries[1]["instances"], serde_json::json!(["o-1"]));
+        assert_eq!(
+            entries[1]["payloadSchema"]["properties"]["id"]["type"], "string",
+            "a schema is a JSON object, not an escaped string"
+        );
+        let events = json["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "orders.PlaceOrder");
+        assert_eq!(events[0]["version"], 3);
+        assert_eq!(events[0]["schema"], serde_json::json!({"type": "object"}));
+        assert_eq!(events[0]["services"], serde_json::json!(["audit"]));
+    }
+
+    #[tokio::test]
+    async fn the_catalog_api_filters_by_a_dotted_type() {
+        let s = state();
+        let app = app(s.clone());
+        register_catalogue(&s);
+        let ctx = ContextId::default();
+        let types = crate::registry::RegisteredTypes {
+            command_types: vec!["orders.PlaceOrder".into()],
+            contracts: vec![crate::registry::RegisteredContract {
+                key: crate::catalog::ContractKey {
+                    type_name: "orders.PlaceOrder".into(),
+                    payload_version: 2,
+                    response_version: 1,
+                },
+                kind: crate::registry::Kind::Command,
+                shared: false,
+                subscription: false,
+                payload_schema: r#"{"type":"object"}"#.into(),
+                response_schema: r#"{"type":"object"}"#.into(),
+            }],
+            ..Default::default()
+        };
+        s.registry
+            .register_contracts(
+                &ctx,
+                "o-2",
+                "orders",
+                &types,
+                crate::registry::Placement::default(),
+                true,
+            )
+            .unwrap();
+
+        let (status, json) = get_json(&app, "/api/v1/catalog/orders.PlaceOrder").await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["entries"].as_array().unwrap();
+        let versions: Vec<_> = entries
+            .iter()
+            .map(|e| e["payloadVersion"].clone())
+            .collect();
+        assert_eq!(versions, [1, 2]);
+        assert!(entries.iter().all(|e| e["type"] == "orders.PlaceOrder"));
+        assert_eq!(json["events"].as_array().unwrap().len(), 1);
+
+        let (status, json) = get_json(&app, "/api/v1/catalog/orders.GetOrder").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["entries"].as_array().unwrap().len(), 1);
+        assert!(json["events"].as_array().unwrap().is_empty());
+
+        let (status, _) = get_json(&app, "/api/v1/catalog/orders.Unknown").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_catalog_api_needs_the_dashboard_token() {
+        let mut s = state();
+        s.config = Arc::new(Config {
+            otlp_endpoint: None,
+            dashboard_token: Some(Secret::new("a-dashboard-token-0123456789")),
+            ..Config::default()
+        });
+        let app = app(s);
+        for uri in ["/api/v1/catalog", "/api/v1/catalog/orders.PlaceOrder"] {
+            let (status, _) = get_json(&app, uri).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
         }
     }
 

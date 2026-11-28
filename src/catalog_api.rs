@@ -1,0 +1,253 @@
+//! The JSON view of the live schema catalogue behind `GET /api/v1/catalog`: every command and
+//! query contract and every event contract the connected services declared, with their canonical
+//! JSON Schemas (as JSON objects), hashes, services and instances. Never a message payload.
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::catalog::{Contract, EventEntry};
+use crate::proto::ContractKind;
+
+/// One command or query contract.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryView {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub kind: &'static str,
+    pub payload_version: u32,
+    pub response_version: u32,
+    pub payload_schema: Value,
+    pub response_schema: Value,
+    pub payload_hash: String,
+    pub response_hash: String,
+    pub services: Vec<String>,
+    pub instances: Vec<String>,
+}
+
+/// One event contract.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventView {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub version: u32,
+    pub schema: Value,
+    pub hash: String,
+    pub services: Vec<String>,
+    pub instances: Vec<String>,
+}
+
+/// The whole catalogue, or the part of it for one type.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CatalogView {
+    pub entries: Vec<EntryView>,
+    pub events: Vec<EventView>,
+}
+
+/// A stored schema is canonical JSON the catalogue already validated; one that somehow is not
+/// reads as `null` rather than failing the whole listing.
+fn schema(canonical: &str) -> Value {
+    serde_json::from_str(canonical).unwrap_or(Value::Null)
+}
+
+impl CatalogView {
+    /// The view of `contracts` and `events`, sorted by type, then versions.
+    pub fn of(contracts: &[Contract], events: &[EventEntry]) -> Self {
+        let mut entries: Vec<EntryView> = contracts
+            .iter()
+            .map(|c| EntryView {
+                type_name: c.key.type_name.clone(),
+                kind: match c.kind {
+                    ContractKind::Command => "command",
+                    ContractKind::Query => "query",
+                    ContractKind::Unspecified => "unspecified",
+                },
+                payload_version: c.key.payload_version,
+                response_version: c.key.response_version,
+                payload_schema: schema(&c.payload_schema),
+                response_schema: schema(&c.response_schema),
+                payload_hash: c.payload_hash.clone(),
+                response_hash: c.response_hash.clone(),
+                services: c.services.iter().cloned().collect(),
+                instances: c.instances.iter().cloned().collect(),
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            (&a.type_name, a.payload_version, a.response_version).cmp(&(
+                &b.type_name,
+                b.payload_version,
+                b.response_version,
+            ))
+        });
+        let mut events: Vec<EventView> = events
+            .iter()
+            .map(|e| EventView {
+                type_name: e.key.type_name.clone(),
+                version: e.key.payload_version,
+                schema: schema(&e.payload_schema),
+                hash: e.payload_hash.clone(),
+                services: e.services.iter().cloned().collect(),
+                instances: e.instances.iter().cloned().collect(),
+            })
+            .collect();
+        events.sort_by(|a, b| (&a.type_name, a.version).cmp(&(&b.type_name, b.version)));
+        Self { entries, events }
+    }
+
+    /// Only what `type_name` names: all its live contracts and its event entries.
+    pub fn only(mut self, type_name: &str) -> Self {
+        self.entries.retain(|e| e.type_name == type_name);
+        self.events.retain(|e| e.type_name == type_name);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.events.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{ContractKey, EventKey, schema_hash};
+    use std::collections::BTreeSet;
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn contract(t: &str, pv: u32, rv: u32, kind: ContractKind, services: &[&str]) -> Contract {
+        let payload = r#"{"properties":{"id":{"type":"string"}},"type":"object"}"#;
+        let response = r#"{"type":"object"}"#;
+        Contract {
+            key: ContractKey {
+                type_name: t.into(),
+                payload_version: pv,
+                response_version: rv,
+            },
+            kind,
+            payload_schema: payload.into(),
+            response_schema: response.into(),
+            payload_hash: schema_hash(payload),
+            response_hash: schema_hash(response),
+            services: set(services),
+            instances: set(&["i-2", "i-1"]),
+        }
+    }
+
+    fn event(t: &str, v: u32) -> EventEntry {
+        let schema = r#"{"type":"object"}"#;
+        EventEntry {
+            key: EventKey {
+                type_name: t.into(),
+                payload_version: v,
+            },
+            payload_schema: schema.into(),
+            payload_hash: schema_hash(schema),
+            services: set(&["billing", "audit"]),
+            instances: set(&["b-1"]),
+        }
+    }
+
+    #[test]
+    fn two_contracts_make_two_sorted_entries_with_schema_objects() {
+        let view = CatalogView::of(
+            &[
+                contract(
+                    "orders.PlaceOrder",
+                    1,
+                    1,
+                    ContractKind::Command,
+                    &["orders"],
+                ),
+                contract("billing.GetInvoice", 1, 1, ContractKind::Query, &["b", "a"]),
+            ],
+            &[],
+        );
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["events"], serde_json::json!([]));
+        let entries = json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["type"], "billing.GetInvoice");
+        assert_eq!(entries[0]["kind"], "query");
+        assert_eq!(entries[0]["services"], serde_json::json!(["a", "b"]));
+        assert_eq!(entries[1]["type"], "orders.PlaceOrder");
+        assert_eq!(entries[1]["kind"], "command");
+        assert_eq!(entries[1]["payloadVersion"], 1);
+        assert_eq!(entries[1]["responseVersion"], 1);
+        assert_eq!(
+            entries[1]["payloadSchema"]["properties"]["id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            entries[1]["responseSchema"],
+            serde_json::json!({"type":"object"})
+        );
+        assert_eq!(entries[1]["instances"], serde_json::json!(["i-1", "i-2"]));
+        assert_eq!(
+            entries[1]["payloadHash"],
+            schema_hash(r#"{"properties":{"id":{"type":"string"}},"type":"object"}"#)
+        );
+        assert!(entries[1]["responseHash"].is_string());
+    }
+
+    #[test]
+    fn versions_of_one_type_sort_by_payload_then_response_version() {
+        let view = CatalogView::of(
+            &[
+                contract("t.A", 2, 1, ContractKind::Command, &["s"]),
+                contract("t.A", 1, 2, ContractKind::Command, &["s"]),
+                contract("t.A", 1, 1, ContractKind::Command, &["s"]),
+            ],
+            &[],
+        );
+        let versions: Vec<(u32, u32)> = view
+            .entries
+            .iter()
+            .map(|e| (e.payload_version, e.response_version))
+            .collect();
+        assert_eq!(versions, [(1, 1), (1, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn events_are_listed_with_a_version_schema_and_hash() {
+        let view = CatalogView::of(&[], &[event("orders.OrderPlaced", 2), event("a.B", 1)]);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["entries"], serde_json::json!([]));
+        let events = json["events"].as_array().unwrap();
+        assert_eq!(events[0]["type"], "a.B");
+        assert_eq!(events[1]["type"], "orders.OrderPlaced");
+        assert_eq!(events[1]["version"], 2);
+        assert_eq!(events[1]["schema"], serde_json::json!({"type":"object"}));
+        assert_eq!(events[1]["hash"], schema_hash(r#"{"type":"object"}"#));
+        assert_eq!(
+            events[1]["services"],
+            serde_json::json!(["audit", "billing"])
+        );
+        assert_eq!(events[1]["instances"], serde_json::json!(["b-1"]));
+    }
+
+    #[test]
+    fn only_keeps_every_contract_and_event_of_the_type() {
+        let view = CatalogView::of(
+            &[
+                contract("t.A", 1, 1, ContractKind::Command, &["s"]),
+                contract("t.A", 2, 1, ContractKind::Command, &["s"]),
+                contract("t.B", 1, 1, ContractKind::Command, &["s"]),
+            ],
+            &[event("t.A", 1), event("t.C", 1)],
+        )
+        .only("t.A");
+        assert_eq!(view.entries.len(), 2);
+        assert_eq!(view.events.len(), 1);
+        assert!(!view.is_empty());
+        assert!(view.only("t.Z").is_empty());
+    }
+
+    #[test]
+    fn an_empty_catalogue_is_two_empty_lists() {
+        let json = serde_json::to_string(&CatalogView::of(&[], &[])).unwrap();
+        assert_eq!(json, r#"{"entries":[],"events":[]}"#);
+    }
+}
