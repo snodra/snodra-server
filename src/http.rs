@@ -368,9 +368,16 @@ async fn api_catalog(State(s): State<HttpState>) -> Response {
 
 /// The live contracts and event entries of one type; 404 when it has none.
 async fn api_catalog_type(State(s): State<HttpState>, Path(type_name): Path<String>) -> Response {
-    let view = CatalogView::of(&s.registry.catalog(), &s.registry.events()).only(&type_name);
+    let mut contracts = s.registry.catalog();
+    contracts.retain(|c| c.key.type_name == type_name);
+    let mut events = s.registry.events();
+    events.retain(|e| e.key.type_name == type_name);
+    let view = CatalogView::of(&contracts, &events);
     if view.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "no live contract or event for this type",
+        );
     }
     fresh_json(view)
 }
@@ -1742,8 +1749,14 @@ mod tests {
         assert_eq!(json["entries"].as_array().unwrap().len(), 1);
         assert!(json["events"].as_array().unwrap().is_empty());
 
-        let (status, _) = get_json(&app, "/api/v1/catalog/orders.Unknown").await;
+        let (status, json) = get_json(&app, "/api/v1/catalog/orders.Unknown").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["error"], "no live contract or event for this type");
+
+        let (status, json) = get_json(&app, "/api/v1/catalog/orders%2EGetOrder").await;
+        assert_eq!(status, StatusCode::OK, "a percent-encoded dot is the dot");
+        assert_eq!(json["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(json["entries"][0]["type"], "orders.GetOrder");
     }
 
     #[tokio::test]

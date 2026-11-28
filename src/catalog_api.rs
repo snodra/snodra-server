@@ -95,13 +95,6 @@ impl CatalogView {
         Self { entries, events }
     }
 
-    /// Only what `type_name` names: all its live contracts and its event entries.
-    pub fn only(mut self, type_name: &str) -> Self {
-        self.entries.retain(|e| e.type_name == type_name);
-        self.events.retain(|e| e.type_name == type_name);
-        self
-    }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.events.is_empty()
     }
@@ -229,20 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn only_keeps_every_contract_and_event_of_the_type() {
-        let view = CatalogView::of(
-            &[
-                contract("t.A", 1, 1, ContractKind::Command, &["s"]),
-                contract("t.A", 2, 1, ContractKind::Command, &["s"]),
-                contract("t.B", 1, 1, ContractKind::Command, &["s"]),
-            ],
-            &[event("t.A", 1), event("t.C", 1)],
-        )
-        .only("t.A");
-        assert_eq!(view.entries.len(), 2);
-        assert_eq!(view.events.len(), 1);
-        assert!(!view.is_empty());
-        assert!(view.only("t.Z").is_empty());
+    fn a_view_is_empty_only_without_entries_and_events() {
+        assert!(CatalogView::of(&[], &[]).is_empty());
+        let one = contract("t.A", 1, 1, ContractKind::Command, &["s"]);
+        assert!(!CatalogView::of(&[one], &[]).is_empty());
+        assert!(!CatalogView::of(&[], &[event("t.A", 1)]).is_empty());
     }
 
     #[test]
