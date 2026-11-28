@@ -1435,6 +1435,32 @@ async fn the_catalogue_page_lists_contracts_and_events_and_opens_their_schemas()
     drop(c);
 }
 
+/// With the catalogue off the page says so instead of drawing empty tables.
+#[tokio::test]
+async fn the_catalogue_page_says_when_the_catalogue_is_off() {
+    let Some(browser) = browser() else {
+        eprintln!("no Chrome or Chromium found: headless check skipped");
+        return;
+    };
+    let (_grpc, http) = common::start_hub_with_http(Config {
+        catalog: false,
+        ..config()
+    })
+    .await;
+    let http: SocketAddr = http.unwrap();
+    let profile = std::env::temp_dir().join(format!(
+        "snodra-server-ui-catalog-off-{}",
+        std::process::id()
+    ));
+    let (dom, _) = rendered(&browser, http, "catalog", &profile).await;
+    assert!(
+        dom.contains("The catalogue is off on this hub (SNODRA_SERVER_CATALOG=off)."),
+        "{dom}"
+    );
+    assert!(!dom.contains("No live contracts"), "{dom}");
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
 #[test]
 fn path_resolution_handles_dot_segments() {
     assert_eq!(resolve("/ui/", "v/abc/app.js"), "/ui/v/abc/app.js");

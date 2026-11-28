@@ -32,6 +32,7 @@ state, and the server only routes.
 - **Multi-server** without server-to-server traffic: every instance is independent.
 - **Authentication** by static token, an OAuth2/OIDC JWT or mTLS, with per-service ACLs.
 - **Dashboard**: live topology, types, the schema catalogue, processors, streams and the event browser, served from the same binary.
+- **Schema catalogue**: on by default, the hub keeps the contracts the connected services declare and routes a request to the instances that serve the version it names. `SNODRA_SERVER_CATALOG=off` removes it: contracts are ignored, routing goes by type name alone, and the catalogue views are empty.
 - **One protocol, four clients**: the Kotlin, Rust, Go and Python libraries speak `snodra.hub.v1`.
 
 ## Run it
@@ -54,7 +55,8 @@ cargo test                # unit and in-process integration tests
 ## Configuration
 
 Everything is environment or flags, prefixed `SNODRA_SERVER_` — listen address, TLS, token file, JWT
-issuer, ACL file, dashboard write access, OTLP. The full table is in the
+issuer, ACL file, dashboard write access, OTLP, and `SNODRA_SERVER_CATALOG` (`on`, the default, or `off`).
+The full table is in the
 [configuration reference](https://snodra.damoreira.com/docs/server/configuration/server/).
 
 ## Documentation

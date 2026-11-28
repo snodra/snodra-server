@@ -487,6 +487,11 @@ pub fn fmt_duration(d: Duration) -> String {
     }
 }
 
+/// `on` or `off`, as `SNODRA_SERVER_CATALOG` reads it.
+fn on_off(on: bool) -> String {
+    if on { "on" } else { "off" }.to_string()
+}
+
 /// [`fmt_duration`] of a bound that may be off: `0` when `None` (the value that unsets it).
 fn optional_duration(d: Option<Duration>) -> String {
     d.map_or_else(|| "0".to_string(), fmt_duration)
@@ -885,6 +890,13 @@ pub fn settings(c: &Config) -> SettingsView {
             "ask the event browser for event payloads (record detail, payload search) for a request that presents the dashboard or write token",
         ),
         setting(
+            "SNODRA_SERVER_CATALOG",
+            on_off(c.catalog),
+            Some(on_off(d.catalog)),
+            Plain,
+            "the schema catalogue: on keeps the contracts services declare and routes by version; off ignores them and routes by type name alone",
+        ),
+        setting(
             "SNODRA_SERVER_EVENT_MAX_TAILS",
             c.event_max_tails.to_string(),
             Some(d.event_max_tails.to_string()),
@@ -1261,7 +1273,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} missing"))
         };
         // The eight settings of the event browser the hub read itself are gone.
-        assert_eq!(v.settings.len(), 49);
+        assert_eq!(v.settings.len(), 50);
+        let catalog = get("SNODRA_SERVER_CATALOG");
+        assert_eq!(catalog.value.as_deref(), Some("on"));
+        assert_eq!(catalog.default.as_deref(), Some("on"));
         for removed in crate::config::REMOVED_SETTINGS {
             assert!(v.settings.iter().all(|s| s.name != removed), "{removed}");
         }

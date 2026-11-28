@@ -644,9 +644,14 @@ pub(crate) fn contract_versions(
     Ok((payload, response))
 }
 
-/// The contract versions of a request that already passed [`contract_versions`] on its way in.
+/// The contract versions of a request that already passed [`Router::versions_of`] on its way in.
 /// The default only keeps a server from panicking on a request that somehow no longer parses.
-fn request_versions(req: &Request) -> (u32, u32) {
+/// Without the catalogue every instance holds the implicit `(1, 1)`, so that is what a request
+/// addresses.
+fn request_versions(catalog: bool, req: &Request) -> (u32, u32) {
+    if !catalog {
+        return (1, 1);
+    }
     contract_versions(&req.headers).unwrap_or((1, 1))
 }
 
@@ -1241,7 +1246,8 @@ impl Router {
             );
             return;
         }
-        let versions = match contract_versions(&req.headers) {
+        // Without the catalogue the version headers mean nothing: they are not even validated.
+        let versions = match self.versions_of(&req.headers) {
             Ok(versions) => versions,
             Err(message) => {
                 self.record_rejected_mode(
@@ -1408,6 +1414,16 @@ impl Router {
         self.dispatch(ctx, &id, &handler, handler_token, req);
     }
 
+    /// The contract a request addresses ([`contract_versions`]); `(1, 1)` whatever the headers say
+    /// when the catalogue is off, because every instance then holds the implicit `(1, 1)`.
+    fn versions_of(&self, headers: &HashMap<String, String>) -> Result<(u32, u32), &'static str> {
+        if self.config.catalog {
+            contract_versions(headers)
+        } else {
+            Ok((1, 1))
+        }
+    }
+
     /// The instance a request goes to: the ring owner of a keyed command, else the best of the
     /// owner's instances for `sender` ([`choose`]).
     fn pick_handler(
@@ -1493,7 +1509,7 @@ impl Router {
             );
             return;
         }
-        let versions = request_versions(&req);
+        let versions = request_versions(self.config.catalog, &req);
         let handler = match self.pick_handler(ctx, &sender, &req.r#type, versions, &req.routing_key)
         {
             Ok((_, handler)) => handler,
@@ -2076,7 +2092,7 @@ impl Router {
                 message,
             );
         }
-        let versions = request_versions(&req);
+        let versions = request_versions(self.config.catalog, &req);
         let ScatterPool {
             kind,
             subscription,
@@ -2460,7 +2476,7 @@ impl Router {
             let message = for_queries(&type_name);
             return self.reject_mode(&m, req_kind, ErrorCode::InvalidRequest, message);
         }
-        let versions = request_versions(&req);
+        let versions = request_versions(self.config.catalog, &req);
         let pool = match self
             .registry
             .stream_candidates_for(ctx, &type_name, versions.0, versions.1)
@@ -3139,7 +3155,7 @@ impl Router {
                 return None;
             }
         }
-        let versions = request_versions(&req);
+        let versions = request_versions(self.config.catalog, &req);
         let pool = match self
             .registry
             .stream_candidates_for(ctx, &type_name, versions.0, versions.1)

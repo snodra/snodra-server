@@ -41,6 +41,8 @@ pub struct EventView {
 /// The whole catalogue, or the part of it for one type.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CatalogView {
+    /// False when the hub runs with `SNODRA_SERVER_CATALOG=off`: the lists are then empty.
+    pub enabled: bool,
     pub entries: Vec<EntryView>,
     pub events: Vec<EventView>,
 }
@@ -92,7 +94,20 @@ impl CatalogView {
             })
             .collect();
         events.sort_by(|a, b| (&a.type_name, a.version).cmp(&(&b.type_name, b.version)));
-        Self { entries, events }
+        Self {
+            enabled: true,
+            entries,
+            events,
+        }
+    }
+
+    /// The view of a hub whose catalogue is off.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            entries: Vec::new(),
+            events: Vec::new(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -232,6 +247,12 @@ mod tests {
     #[test]
     fn an_empty_catalogue_is_two_empty_lists() {
         let json = serde_json::to_string(&CatalogView::of(&[], &[])).unwrap();
-        assert_eq!(json, r#"{"entries":[],"events":[]}"#);
+        assert_eq!(json, r#"{"enabled":true,"entries":[],"events":[]}"#);
+    }
+
+    #[test]
+    fn a_disabled_catalogue_says_so() {
+        let json = serde_json::to_string(&CatalogView::disabled()).unwrap();
+        assert_eq!(json, r#"{"enabled":false,"entries":[],"events":[]}"#);
     }
 }

@@ -363,11 +363,20 @@ async fn api_graph(State(s): State<HttpState>) -> Response {
 
 /// The live schema catalogue: every command, query and event contract.
 async fn api_catalog(State(s): State<HttpState>) -> Response {
+    if !s.config.catalog {
+        return fresh_json(CatalogView::disabled());
+    }
     fresh_json(CatalogView::of(&s.registry.catalog(), &s.registry.events()))
 }
 
 /// The live contracts and event entries of one type; 404 when it has none.
 async fn api_catalog_type(State(s): State<HttpState>, Path(type_name): Path<String>) -> Response {
+    if !s.config.catalog {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "the catalogue is off on this hub (SNODRA_SERVER_CATALOG=off)",
+        );
+    }
     let mut contracts = s.registry.catalog();
     contracts.retain(|c| c.key.type_name == type_name);
     let mut events = s.registry.events();
@@ -1675,7 +1684,10 @@ mod tests {
         let app = app(s.clone());
         let (status, json) = get_json(&app, "/api/v1/catalog").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json, serde_json::json!({"entries": [], "events": []}));
+        assert_eq!(
+            json,
+            serde_json::json!({"enabled": true, "entries": [], "events": []})
+        );
 
         register_catalogue(&s);
         let (status, json) = get_json(&app, "/api/v1/catalog").await;
@@ -1757,6 +1769,32 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "a percent-encoded dot is the dot");
         assert_eq!(json["entries"].as_array().unwrap().len(), 1);
         assert_eq!(json["entries"][0]["type"], "orders.GetOrder");
+    }
+
+    #[tokio::test]
+    async fn the_catalog_api_of_a_hub_with_the_catalogue_off_is_disabled() {
+        let mut s = state();
+        s.config = Arc::new(Config {
+            otlp_endpoint: None,
+            catalog: false,
+            ..Config::default()
+        });
+        let app = app(s.clone());
+        register_catalogue(&s);
+        let (status, json) = get_json(&app, "/api/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json,
+            serde_json::json!({"enabled": false, "entries": [], "events": []})
+        );
+        let (status, json) = get_json(&app, "/api/v1/catalog/orders.PlaceOrder").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("catalogue is off")),
+            "{json}"
+        );
     }
 
     #[tokio::test]

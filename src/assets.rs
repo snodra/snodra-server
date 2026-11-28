@@ -156,6 +156,8 @@ mod tests {
         assert!(page.contains("id: 'catalog'"));
         assert!(page.contains("title: 'Catalogue'"));
         assert!(page.contains("ctx.api.get('catalog')"));
+        assert!(page.contains("enabled !== false"));
+        assert!(page.contains("The catalogue is off on this hub (SNODRA_SERVER_CATALOG=off)."));
     }
 
     #[test]

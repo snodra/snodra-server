@@ -49,17 +49,19 @@ export default {
     const meta = h('span', { class: 'meta' });
     const contracts = h('div');
     const events = h('div');
+    const off = h('div');
+    const controls = h('div', { class: 'controls' }, search);
+    const contractsCard = h('section', { class: 'card', 'aria-label': 'Contracts' },
+      h('div', { class: 'card-head' }, h('h2', null, 'Contracts'),
+        h('span', { class: 'meta' }, 'Commands and queries the connected services declared')),
+      contracts);
+    const eventsCard = h('section', { class: 'card', 'aria-label': 'Events' },
+      h('div', { class: 'card-head' }, h('h2', null, 'Events'),
+        h('span', { class: 'meta' }, 'Event types the connected services consume')),
+      events);
     root.append(
       h('div', { class: 'card-head' }, h('h1', null, 'Catalogue'), meta),
-      h('div', { class: 'controls' }, search),
-      h('section', { class: 'card', 'aria-label': 'Contracts' },
-        h('div', { class: 'card-head' }, h('h2', null, 'Contracts'),
-          h('span', { class: 'meta' }, 'Commands and queries the connected services declared')),
-        contracts),
-      h('section', { class: 'card', 'aria-label': 'Events' },
-        h('div', { class: 'card-head' }, h('h2', null, 'Events'),
-          h('span', { class: 'meta' }, 'Event types the connected services consume')),
-        events));
+      off, controls, contractsCard, eventsCard);
 
     const toggle = (key) => {
       if (open.has(key)) open.delete(key);
@@ -101,6 +103,16 @@ export default {
     };
 
     const render = () => {
+      const enabled = last.enabled !== false;
+      fill(off, enabled ? null : h('p', { class: 'empty' },
+        'The catalogue is off on this hub (SNODRA_SERVER_CATALOG=off).'));
+      controls.hidden = !enabled;
+      contractsCard.hidden = !enabled;
+      eventsCard.hidden = !enabled;
+      if (!enabled) {
+        meta.textContent = '';
+        return;
+      }
       const q = query.trim().toLowerCase();
       const matches = (e) => !q || [e.type, ...e.services].some((s) => s.toLowerCase().includes(q));
       const entries = last.entries.filter(matches);

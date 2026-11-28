@@ -185,6 +185,11 @@ pub struct Config {
     /// Event tails (`/api/v1/events/tail`) open at once on this hub; one more is answered 429.
     /// `SNODRA_SERVER_EVENT_MAX_TAILS`, default 4, 1 to [`MAX_EVENT_TAILS`].
     pub event_max_tails: usize,
+    /// Whether the schema catalogue exists on this hub. `SNODRA_SERVER_CATALOG`: `on` (default) or
+    /// `off`. Off: `Register` contracts and event contracts are ignored, every type is served as
+    /// the implicit contract `(1, 1)`, requests route by type name alone and the catalogue
+    /// views are empty.
+    pub catalog: bool,
     /// The settings of [`REMOVED_SETTINGS`] the environment still sets: they are not read, and
     /// each is a startup warning ([`Config::security_warnings`]).
     pub removed_settings: Vec<&'static str>,
@@ -255,6 +260,7 @@ impl Default for Config {
             jwks_fetch_timeout: Duration::from_secs(10),
             event_payloads: false,
             event_max_tails: 4,
+            catalog: true,
             removed_settings: Vec::new(),
         }
     }
@@ -440,6 +446,9 @@ impl Config {
         }
         if let Some(v) = var("SNODRA_SERVER_EVENT_MAX_TAILS") {
             c.event_max_tails = v.trim().parse().context("SNODRA_SERVER_EVENT_MAX_TAILS")?;
+        }
+        if let Some(v) = var("SNODRA_SERVER_CATALOG") {
+            c.catalog = parse_on_off(&v).context("SNODRA_SERVER_CATALOG")?;
         }
         c.removed_settings = REMOVED_SETTINGS
             .into_iter()
@@ -1040,6 +1049,15 @@ pub fn peer_origin(url: &str) -> anyhow::Result<String> {
         Some(p) => format!("{scheme}://{host}:{p}"),
         None => format!("{scheme}://{host}"),
     })
+}
+
+/// `on` or `off`, any case; nothing else.
+fn parse_on_off(s: &str) -> anyhow::Result<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => bail!("{other:?} is not on or off"),
+    }
 }
 
 /// `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`, any case.
@@ -2312,6 +2330,28 @@ mod tests {
         assert_eq!(limits.slots, crate::tls::MAX_HANDSHAKES);
         assert!(with_env(&[("SNODRA_SERVER_TLS_HANDSHAKE_TIMEOUT", "0")]).is_err());
         assert!(with_env(&[("SNODRA_SERVER_TLS_HANDSHAKES_PER_IP", "many")]).is_err());
+    }
+
+    #[test]
+    fn the_catalogue_is_on_by_default_and_can_be_switched_off() {
+        assert!(Config::default().catalog);
+        assert!(with_env(&[]).unwrap().catalog);
+        assert!(
+            with_env(&[("SNODRA_SERVER_CATALOG", "")]).unwrap().catalog,
+            "an empty variable is unset, like its siblings"
+        );
+        for (value, expected) in [("on", true), ("off", false), (" OFF ", false), ("On", true)] {
+            let c = with_env(&[("SNODRA_SERVER_CATALOG", value)]).unwrap();
+            assert_eq!(c.catalog, expected, "{value:?}");
+        }
+        for value in ["true", "false", "1", "disabled", "of"] {
+            let err = with_env(&[("SNODRA_SERVER_CATALOG", value)])
+                .expect_err(&format!("SNODRA_SERVER_CATALOG={value:?}"));
+            assert!(
+                err.to_string().contains("SNODRA_SERVER_CATALOG"),
+                "{value:?}: {err:#}"
+            );
+        }
     }
 
     #[test]

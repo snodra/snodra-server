@@ -19,6 +19,8 @@ pub struct CatalogService {
     pub registry: Arc<Registry>,
     /// Access control: a catalogue call is judged like a client of the hub.
     pub auth: Arc<Authorizer>,
+    /// False with `SNODRA_SERVER_CATALOG=off`: the catalogue does not exist on this hub.
+    pub enabled: bool,
 }
 
 impl CatalogService {
@@ -56,6 +58,9 @@ impl Catalog for CatalogService {
         request: Request<ListCatalogRequest>,
     ) -> Result<Response<ListCatalogResponse>, Status> {
         self.authorize(&request).await?;
+        if !self.enabled {
+            return Ok(Response::new(ListCatalogResponse { entries: vec![] }));
+        }
         let entries: Vec<CatalogEntry> = self
             .registry
             .catalog_unhashed()
@@ -71,6 +76,9 @@ impl Catalog for CatalogService {
         request: Request<GetCatalogRequest>,
     ) -> Result<Response<CatalogEntry>, Status> {
         self.authorize(&request).await?;
+        if !self.enabled {
+            return Err(Status::not_found("the catalogue is off on this hub"));
+        }
         let wanted = request.into_inner();
         if wanted.r#type.is_empty() {
             return Err(Status::invalid_argument("type must not be empty"));

@@ -252,6 +252,30 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
     })
 }
 
+/// [`validated_registration`] for a hub whose catalogue is `catalog`. With the catalogue off the
+/// contracts and event contracts of the `Register` are ignored whole (neither validated nor
+/// kept), so only the type lists remain and each type is served as the implicit `(1, 1)`.
+fn registration(catalog: bool, reg: &Register) -> Result<RegisteredTypes, Status> {
+    if catalog {
+        return validated_registration(reg);
+    }
+    if !reg.contracts.is_empty() || !reg.event_contracts.is_empty() {
+        debug!(
+            contracts = reg.contracts.len(),
+            events = reg.event_contracts.len(),
+            "the catalogue is off: contracts ignored"
+        );
+    }
+    Ok(RegisteredTypes {
+        command_types: reg.command_types.clone(),
+        query_types: reg.query_types.clone(),
+        shared_query_types: reg.shared_query_types.clone(),
+        subscription_query_types: reg.subscription_query_types.clone(),
+        contracts: Vec::new(),
+        events: Vec::new(),
+    })
+}
+
 /// Response stream; dropping it (the client went away, or hyper finished the body) cancels the
 /// stream task.
 struct ResponseStream {
@@ -373,7 +397,7 @@ impl StreamCtx {
                     &reg.service_name,
                     types,
                     placement.clone(),
-                    true,
+                    self.config.catalog,
                 )
             })?;
         Some(match result {
@@ -572,7 +596,7 @@ async fn run_stream(
     }
     // Validate the contracts and events before any session or registry state exists: a
     // malformed or oversized schema refuses the handshake outright.
-    let types = match validated_registration(&first) {
+    let types = match registration(ctx.config.catalog, &first) {
         Ok(types) => types,
         Err(status) => {
             warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), "register rejected");
@@ -757,7 +781,7 @@ async fn run_stream(
                 }
                 // The contracts and events are validated before anything is recorded; a bad
                 // re-register closes the stream like a bad first `Register`.
-                let types = match validated_registration(&reg) {
+                let types = match registration(ctx.config.catalog, &reg) {
                     Ok(types) => types,
                     Err(status) => {
                         if let Some(tx) = out.upgrade() {
@@ -1564,6 +1588,60 @@ mod tests {
         // The last consumer strips it.
         registry.unregister(&ctx.context, "i1", Instant::now());
         assert!(registry.events().is_empty());
+    }
+
+    #[test]
+    fn with_the_catalogue_off_contracts_are_ignored_and_types_are_implicit() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let mut ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        ctx.config = Arc::new(Config {
+            catalog: false,
+            ..Config::default()
+        });
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let mut reg = register_with(
+            "i1",
+            "orders",
+            vec![message_contract("orders.PlaceOrder", b"not json", b"{}")],
+            vec![EventContract {
+                r#type: "orders.OrderPlaced".into(),
+                payload_version: 2,
+                payload_schema: b"not json".to_vec(),
+                schema_override: false,
+            }],
+        );
+        reg.command_types.push("orders.Cancel".into());
+        assert!(validated_registration(&reg).is_err(), "on, it is refused");
+        let types = registration(ctx.config.catalog, &reg).unwrap();
+        assert!(types.contracts.is_empty() && types.events.is_empty());
+        assert!(matches!(
+            ctx.register(token, &reg, &types, &Placement::default()),
+            Some(Ok(()))
+        ));
+        // Both types are the implicit (1, 1) with no schema: the views of an off hub hide them.
+        let keys: Vec<_> = registry
+            .catalog()
+            .iter()
+            .map(|c| {
+                (
+                    c.key.type_name.clone(),
+                    c.key.payload_version,
+                    c.payload_schema.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("orders.Cancel".to_string(), 1, String::new()),
+                ("orders.PlaceOrder".to_string(), 1, String::new()),
+            ]
+        );
+        assert!(registry.events().is_empty());
+        let picked = registry
+            .pick_target_for(&ctx.context, "orders.Cancel", 1, 1, "")
+            .unwrap();
+        assert_eq!(picked.0, Kind::Command);
     }
 
     #[test]
