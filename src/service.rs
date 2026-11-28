@@ -36,7 +36,10 @@ use crate::proto::{
     client_message, server_message,
 };
 use crate::protocol;
-use crate::registry::{Placement, RegisterError, RegisteredTypes, Registry, effective_load_factor};
+use crate::registry::{
+    ContractConflictReason, Placement, RegisterError, RegisteredTypes, Registry,
+    effective_load_factor,
+};
 use crate::router::{OpenRefused, Router};
 use crate::session::{SessionMeta, Sessions, Superseded};
 use crate::topology::{ClockAnchor, snapshot};
@@ -275,6 +278,7 @@ impl StreamCtx {
                         query_types: reg.query_types.clone(),
                         shared_query_types: reg.shared_query_types.clone(),
                         subscription_query_types: reg.subscription_query_types.clone(),
+                        contracts: Vec::new(),
                     },
                     placement.clone(),
                 )
@@ -305,15 +309,22 @@ impl StreamCtx {
                 Err(match e {
                     RegisterError::DuplicateTypeAcrossKinds { .. }
                     | RegisterError::SharedAndExclusive { .. }
-                    | RegisterError::SubscriptionNotAQuery { .. } => {
-                        Status::invalid_argument(e.to_string())
-                    }
+                    | RegisterError::SubscriptionNotAQuery { .. }
+                    | RegisterError::UnknownContract { .. }
+                    | RegisterError::MissingContract { .. }
+                    | RegisterError::ContractConflict {
+                        reason:
+                            ContractConflictReason::Duplicate | ContractConflictReason::Disagrees,
+                        ..
+                    } => Status::invalid_argument(e.to_string()),
                     RegisterError::TypeOwnedByOtherService { .. }
                     | RegisterError::KindConflict { .. }
                     | RegisterError::SharingConflict { .. }
-                    | RegisterError::SubscriptionConflict { .. } => {
-                        Status::already_exists(e.to_string())
-                    }
+                    | RegisterError::SubscriptionConflict { .. }
+                    | RegisterError::ContractConflict {
+                        reason: ContractConflictReason::DifferentSchema,
+                        ..
+                    } => Status::already_exists(e.to_string()),
                 })
             }
         })

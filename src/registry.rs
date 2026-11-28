@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh64::xxh64;
 
+use crate::catalog::{Contract, ContractKey, schema_hash};
 use crate::context::ContextId;
+use crate::proto::ContractKind;
 
 pub type InstanceId = String;
 
@@ -44,6 +46,12 @@ pub fn effective_load_factor(load_factor: u32) -> u32 {
     } else {
         load_factor
     }
+}
+
+/// A protobuf contract version of 0 reads as 1: absent and zero share the wire default, so a
+/// declared 0 never creates a distinct contract.
+fn resolve_version(version: u32) -> u32 {
+    if version == 0 { 1 } else { version }
 }
 
 /// `128 * load_factor / 100` virtual nodes, clamped to 8..=1024.
@@ -113,6 +121,27 @@ pub struct RegisteredTypes {
     pub query_types: Vec<String>,
     pub shared_query_types: Vec<String>,
     pub subscription_query_types: Vec<String>,
+    /// One contract per declared command or query type (see [`RegisteredContract`]). Empty when
+    /// the catalogue is off or the client sends none; a declared type without a contract is
+    /// either refused ([`RegisterError::MissingContract`]) or left name-only, per
+    /// [`Registry::register_contracts`].
+    pub contracts: Vec<RegisteredContract>,
+}
+
+/// The contract one `Register` declares for a command or query type: its versions and the
+/// canonical JSON Schemas of the payload and response. The `kind`, `shared` and `subscription`
+/// flags must agree with the lists the type appears in. A version of 0 reads as 1 at this
+/// boundary, so a declared 0 never creates a distinct contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredContract {
+    pub key: ContractKey,
+    pub kind: Kind,
+    pub shared: bool,
+    pub subscription: bool,
+    /// Canonical JSON Schema document of the payload ([`crate::catalog::canonical_json`] output).
+    pub payload_schema: String,
+    /// Canonical JSON Schema document of the response.
+    pub response_schema: String,
 }
 
 /// What the registry decided for a request.
@@ -173,6 +202,31 @@ pub enum RegisterError {
         owner: String,
         owner_subscription: bool,
     },
+    /// A contract names a type this `Register` does not declare as a command or query.
+    UnknownContract {
+        type_name: String,
+    },
+    /// `require_contracts` is set and a declared type has no contract.
+    MissingContract {
+        type_name: String,
+    },
+    /// A contract was refused: see [`ContractConflictReason`] for which.
+    ContractConflict {
+        type_name: String,
+        reason: ContractConflictReason,
+    },
+}
+
+/// Why a contract was refused ([`RegisterError::ContractConflict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractConflictReason {
+    /// Two contracts in one `Register` name the same type (a type has exactly one contract).
+    Duplicate,
+    /// The contract's `kind`, `shared` or `subscription` flag disagrees with the lists the type
+    /// appears in.
+    Disagrees,
+    /// A live contract for the same key already has different content.
+    DifferentSchema,
 }
 
 impl Kind {
@@ -236,6 +290,26 @@ impl fmt::Display for RegisterError {
                     "a query type, not a subscription type"
                 }
             ),
+            Self::UnknownContract { type_name } => write!(
+                f,
+                "type {type_name} has a contract but is not declared as a command or query"
+            ),
+            Self::MissingContract { type_name } => {
+                write!(f, "type {type_name} is declared without a contract")
+            }
+            Self::ContractConflict { type_name, reason } => match reason {
+                ContractConflictReason::Duplicate => {
+                    write!(f, "type {type_name} has more than one contract")
+                }
+                ContractConflictReason::Disagrees => write!(
+                    f,
+                    "type {type_name}'s contract disagrees with its declared kind, shared or subscription flag"
+                ),
+                ContractConflictReason::DifferentSchema => write!(
+                    f,
+                    "type {type_name} already has a live contract with a different schema"
+                ),
+            },
         }
     }
 }
@@ -409,7 +483,33 @@ struct InstanceEntry {
     types: Vec<(String, Kind)>,
     /// The query types of `types` registered as shared.
     shared: Vec<String>,
+    /// The contracts this instance serves, one per handled type (empty when the catalogue is off
+    /// and no contract was declared).
+    contracts: Vec<ContractKey>,
     placement: Placement,
+}
+
+/// One live contract `(type, payload version, response version)` and the instances serving it.
+struct ContractEntry {
+    kind: Kind,
+    shared: bool,
+    subscription: bool,
+    payload_schema: String,
+    response_schema: String,
+    /// Instance id -> service name. Never empty while the entry is in the map (the last instance
+    /// to leave strips it).
+    instances: BTreeMap<String, String>,
+    /// Consistent-hash ring over the instances serving the contract (a keyed command).
+    ring: Ring,
+    /// Round-robin counter shared by the unkeyed [`Registry::pick_target_for`] and
+    /// [`Registry::stream_candidates_for`] pools.
+    rr: usize,
+}
+
+impl ContractEntry {
+    fn first_service(&self) -> String {
+        self.instances.values().next().cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
@@ -417,6 +517,8 @@ struct Inner {
     types: HashMap<String, Owner>,
     services: HashMap<String, ServiceEntry>,
     instances: HashMap<InstanceId, InstanceEntry>,
+    /// Sorted by [`ContractKey`], so [`Registry::catalog`] lists contracts in order.
+    contracts: BTreeMap<ContractKey, ContractEntry>,
 }
 
 impl Inner {
@@ -433,6 +535,18 @@ impl Inner {
                 if hold.holders == 0 {
                     hold.orphaned_at = Some(now);
                 }
+            }
+        }
+        // Strip a contract the instance was its last server of (immediate; a later registration
+        // may reuse the numbers with different content).
+        for key in &entry.contracts {
+            let empty = self.contracts.get_mut(key).is_some_and(|c| {
+                c.instances.remove(instance_id);
+                c.ring.remove(instance_id);
+                c.instances.is_empty()
+            });
+            if empty {
+                self.contracts.remove(key);
             }
         }
         if let Some(svc) = self.services.get_mut(&entry.service) {
@@ -503,19 +617,40 @@ impl Registry {
             query_types: query_types.to_vec(),
             shared_query_types: Vec::new(),
             subscription_query_types: Vec::new(),
+            contracts: Vec::new(),
         };
         self.register_types(ctx, instance_id, service, &types, placement)
     }
 
     /// Atomic: on error nothing changes. Replaces a previous registration of the same instance.
-    /// A load factor of 0 in `placement` reads as 100.
+    /// A load factor of 0 in `placement` reads as 100. Contracts are not required (the catalogue
+    /// off path): a declared type without a contract stays name-only, so this is
+    /// [`Registry::register_contracts`] with `require_contracts = false`.
     pub fn register_types(
         &self,
         ctx: &ContextId,
         instance_id: &str,
         service: &str,
         types: &RegisteredTypes,
+        placement: Placement,
+    ) -> Result<(), RegisterError> {
+        self.register_contracts(ctx, instance_id, service, types, placement, false)
+    }
+
+    /// [`Registry::register_types`] with the contract rule. When `require_contracts` is true every
+    /// declared command/query type must have exactly one contract; a missing, extra or duplicate
+    /// contract is a [`RegisterError`]. When false (catalogue off), a type without a contract is
+    /// left name-only and [`Registry::pick_target`] keeps routing by name; a declared contract is
+    /// still validated and stored. A contract version of 0 reads as 1 (never a distinct contract),
+    /// and a live contract with the same key but different content is refused as a whole.
+    pub fn register_contracts(
+        &self,
+        ctx: &ContextId,
+        instance_id: &str,
+        service: &str,
+        types: &RegisteredTypes,
         mut placement: Placement,
+        require_contracts: bool,
     ) -> Result<(), RegisterError> {
         check_context(ctx);
         placement.load_factor = effective_load_factor(placement.load_factor);
@@ -596,6 +731,90 @@ impl Registry {
             }
         }
 
+        // One contract per declared type, agreeing with its kind/shared/subscription lists.
+        let mut declared: HashMap<&str, (Kind, bool, bool)> = HashMap::new();
+        for (t, kind, is_shared, is_subscription) in &wanted {
+            declared.insert(t.as_str(), (*kind, *is_shared, *is_subscription));
+        }
+        // (key, kind, shared, subscription, payload_schema, response_schema)
+        let mut contracts: Vec<(ContractKey, Kind, bool, bool, String, String)> = Vec::new();
+        let mut contracted: HashMap<&str, ()> = HashMap::new();
+        for c in &types.contracts {
+            let (kind, is_shared, is_subscription) = match declared.get(c.key.type_name.as_str()) {
+                Some(&flags) => flags,
+                None => {
+                    return Err(RegisterError::UnknownContract {
+                        type_name: c.key.type_name.clone(),
+                    });
+                }
+            };
+            if c.kind != kind || c.shared != is_shared || c.subscription != is_subscription {
+                return Err(RegisterError::ContractConflict {
+                    type_name: c.key.type_name.clone(),
+                    reason: ContractConflictReason::Disagrees,
+                });
+            }
+            let key = ContractKey {
+                type_name: c.key.type_name.clone(),
+                payload_version: resolve_version(c.key.payload_version),
+                response_version: resolve_version(c.key.response_version),
+            };
+            if contracted.insert(c.key.type_name.as_str(), ()).is_some() {
+                return Err(RegisterError::ContractConflict {
+                    type_name: c.key.type_name.clone(),
+                    reason: ContractConflictReason::Duplicate,
+                });
+            }
+            contracts.push((
+                key,
+                c.kind,
+                c.shared,
+                c.subscription,
+                c.payload_schema.clone(),
+                c.response_schema.clone(),
+            ));
+        }
+        if require_contracts {
+            for (t, _, _, _) in &wanted {
+                if !contracted.contains_key(t.as_str()) {
+                    return Err(RegisterError::MissingContract {
+                        type_name: (*t).clone(),
+                    });
+                }
+            }
+        } else {
+            // Catalogue off: a declared type without a contract is stored as an implicit (1,1)
+            // with empty schemas; name-only routing keeps working.
+            for (t, kind, is_shared, is_subscription) in &wanted {
+                if !contracted.contains_key(t.as_str()) {
+                    contracts.push((
+                        ContractKey {
+                            type_name: (*t).clone(),
+                            payload_version: 1,
+                            response_version: 1,
+                        },
+                        *kind,
+                        *is_shared,
+                        *is_subscription,
+                        String::new(),
+                        String::new(),
+                    ));
+                }
+            }
+        }
+        // A live contract with the same key but different content is refused.
+        for (key, _, _, _, payload_schema, response_schema) in &contracts {
+            if let Some(live) = inner.contracts.get(key)
+                && (live.payload_schema != *payload_schema
+                    || live.response_schema != *response_schema)
+            {
+                return Err(RegisterError::ContractConflict {
+                    type_name: key.type_name.clone(),
+                    reason: ContractConflictReason::DifferentSchema,
+                });
+            }
+        }
+
         let now = Instant::now();
         inner.remove_instance(instance_id, now);
 
@@ -619,6 +838,32 @@ impl Registry {
         if !wanted.is_empty() {
             svc.ring.add(instance_id, vnodes_for(placement.load_factor));
         }
+
+        let mut instance_contracts: Vec<ContractKey> = Vec::new();
+        for (key, kind, shared, subscription, payload_schema, response_schema) in contracts {
+            let entry = inner
+                .contracts
+                .entry(key.clone())
+                .or_insert_with(|| ContractEntry {
+                    kind,
+                    shared,
+                    subscription,
+                    payload_schema: payload_schema.clone(),
+                    response_schema: response_schema.clone(),
+                    instances: BTreeMap::new(),
+                    ring: Ring::default(),
+                    rr: 0,
+                });
+            entry
+                .instances
+                .entry(instance_id.to_string())
+                .or_insert_with(|| service.to_string());
+            entry
+                .ring
+                .add(instance_id, vnodes_for(placement.load_factor));
+            instance_contracts.push(key);
+        }
+
         inner.instances.insert(
             instance_id.to_string(),
             InstanceEntry {
@@ -632,6 +877,7 @@ impl Registry {
                     .into_iter()
                     .map(|(t, k, _, _)| (t.clone(), k))
                     .collect(),
+                contracts: instance_contracts,
                 placement,
             },
         );
@@ -679,6 +925,7 @@ impl Registry {
             types,
             services,
             instances,
+            ..
         } = &mut *inner;
         let owner = types.get_mut(type_name).ok_or(PickError::UnknownType)?;
         let kind = owner.kind;
@@ -802,6 +1049,7 @@ impl Registry {
             types,
             services,
             instances,
+            ..
         } = &mut *inner;
         let owner = types.get_mut(type_name).ok_or(PickError::UnknownType)?;
         let kind = owner.kind;
@@ -839,6 +1087,134 @@ impl Registry {
         Ok(StreamPool {
             kind,
             subscription,
+            candidates,
+            rotation,
+        })
+    }
+
+    /// The contract-aware ring target of a keyed command, or every live instance serving the
+    /// `(type, payload_version, response_version)` contract (of every service, for a shared
+    /// type). A version of 0 reads as 1. The router reads the reserved headers and calls this;
+    /// the plain [`Registry::pick_target`] stays name-only for the catalogue-off path. Returns
+    /// [`PickError::UnknownType`] when no instance serves the contract.
+    pub fn pick_target_for(
+        &self,
+        ctx: &ContextId,
+        type_name: &str,
+        payload_version: u32,
+        response_version: u32,
+        routing_key: &str,
+    ) -> Result<(Kind, Target), PickError> {
+        check_context(ctx);
+        let key = ContractKey {
+            type_name: type_name.to_string(),
+            payload_version: resolve_version(payload_version),
+            response_version: resolve_version(response_version),
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let Inner {
+            contracts,
+            instances,
+            ..
+        } = &mut *inner;
+        let contract = contracts.get_mut(&key).ok_or(PickError::UnknownType)?;
+        let kind = contract.kind;
+        if !contract.shared && kind == Kind::Command && !routing_key.is_empty() {
+            let service = contract.first_service();
+            let hash = xxh64(format!("{service}:{routing_key}").as_bytes(), 0);
+            let id = contract
+                .ring
+                .lookup(hash)
+                .cloned()
+                .ok_or(PickError::UnknownType)?;
+            return Ok((kind, Target::Keyed(id)));
+        }
+        let mut candidates = contract_candidates(contract, instances);
+        if candidates.is_empty() {
+            return Err(PickError::UnknownType);
+        }
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
+        let rotation = contract.rr;
+        contract.rr = contract.rr.wrapping_add(1);
+        Ok((
+            kind,
+            Target::Candidates {
+                candidates,
+                rotation,
+            },
+        ))
+    }
+
+    /// Every live instance serving the `(type, payload_version, response_version)` contract,
+    /// sorted by service then instance id, the contract's kind and its subscription flag. A
+    /// version of 0 reads as 1.
+    pub fn scatter_targets_for(
+        &self,
+        ctx: &ContextId,
+        type_name: &str,
+        payload_version: u32,
+        response_version: u32,
+    ) -> Result<ScatterPool, PickError> {
+        check_context(ctx);
+        let key = ContractKey {
+            type_name: type_name.to_string(),
+            payload_version: resolve_version(payload_version),
+            response_version: resolve_version(response_version),
+        };
+        let inner = self.inner.lock().unwrap();
+        let contract = inner.contracts.get(&key).ok_or(PickError::UnknownType)?;
+        let mut targets: Vec<ScatterTarget> = contract
+            .instances
+            .iter()
+            .map(|(id, service)| ScatterTarget {
+                id: id.clone(),
+                service: service.clone(),
+            })
+            .collect();
+        targets.sort_by(|a, b| a.service.cmp(&b.service).then(a.id.cmp(&b.id)));
+        if targets.is_empty() {
+            return Err(PickError::UnknownType);
+        }
+        Ok(ScatterPool {
+            kind: contract.kind,
+            subscription: contract.subscription,
+            targets,
+        })
+    }
+
+    /// The candidates of a streaming query on a contract: every live instance serving the
+    /// `(type, payload_version, response_version)` contract, sorted by id, with the contract's
+    /// rotation counter, kind and subscription flag. A version of 0 reads as 1.
+    pub fn stream_candidates_for(
+        &self,
+        ctx: &ContextId,
+        type_name: &str,
+        payload_version: u32,
+        response_version: u32,
+    ) -> Result<StreamPool, PickError> {
+        check_context(ctx);
+        let key = ContractKey {
+            type_name: type_name.to_string(),
+            payload_version: resolve_version(payload_version),
+            response_version: resolve_version(response_version),
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let Inner {
+            contracts,
+            instances,
+            ..
+        } = &mut *inner;
+        let contract = contracts.get_mut(&key).ok_or(PickError::UnknownType)?;
+        let mut candidates = contract_candidates(contract, instances);
+        if candidates.is_empty() {
+            return Err(PickError::UnknownType);
+        }
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
+        let rotation = contract.rr;
+        contract.rr = contract.rr.wrapping_add(1);
+        Ok(StreamPool {
+            kind: contract.kind,
+            subscription: contract.subscription,
             candidates,
             rotation,
         })
@@ -985,6 +1361,29 @@ impl Registry {
             services: by_service.into_values().collect(),
         }
     }
+
+    /// Every live command and query contract, sorted by type, then payload version, then response
+    /// version. The catalogue API reads this snapshot; a contract with no instance is stripped.
+    pub fn catalog(&self) -> Vec<Contract> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .contracts
+            .iter()
+            .map(|(key, c)| Contract {
+                key: key.clone(),
+                kind: match c.kind {
+                    Kind::Command => ContractKind::Command,
+                    Kind::Query => ContractKind::Query,
+                },
+                payload_schema: c.payload_schema.clone(),
+                response_schema: c.response_schema.clone(),
+                payload_hash: schema_hash(&c.payload_schema),
+                response_hash: schema_hash(&c.response_schema),
+                services: c.instances.values().cloned().collect(),
+                instances: c.instances.keys().cloned().collect(),
+            })
+            .collect()
+    }
 }
 
 /// The instances of `svc` that are routing targets (registered with at least one type), sorted.
@@ -996,6 +1395,26 @@ fn candidates_of(
         .iter()
         .filter_map(|id| {
             let entry = instances.get(id).filter(|e| !e.types.is_empty())?;
+            Some(Candidate {
+                id: id.clone(),
+                load_factor: entry.placement.load_factor,
+                tags: entry.placement.tags.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The instances serving `contract` (a contract's instance set is exact: an instance registered
+/// the contract or it did not), each with its placement.
+fn contract_candidates(
+    contract: &ContractEntry,
+    instances: &HashMap<InstanceId, InstanceEntry>,
+) -> Vec<Candidate> {
+    contract
+        .instances
+        .keys()
+        .filter_map(|id| {
+            let entry = instances.get(id)?;
             Some(Candidate {
                 id: id.clone(),
                 load_factor: entry.placement.load_factor,
@@ -1871,5 +2290,413 @@ mod tests {
         assert!(!r.scatter_targets(&D, "q.Find").unwrap().subscription);
         assert!(r.stream_candidates(&D, "q.W").unwrap().subscription);
         assert!(!r.stream_candidates(&D, "q.Find").unwrap().subscription);
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Contracts
+
+    fn contract(t: &str, pv: u32, rv: u32, payload: &str, response: &str) -> RegisteredContract {
+        RegisteredContract {
+            key: ContractKey {
+                type_name: t.to_string(),
+                payload_version: pv,
+                response_version: rv,
+            },
+            kind: Kind::Command,
+            shared: false,
+            subscription: false,
+            payload_schema: payload.to_string(),
+            response_schema: response.to_string(),
+        }
+    }
+
+    fn reg_contracts(
+        r: &Registry,
+        id: &str,
+        service: &str,
+        commands: &[&str],
+        contracts: Vec<RegisteredContract>,
+        require: bool,
+    ) -> Result<(), RegisterError> {
+        let mut types = RegisteredTypes {
+            command_types: s(commands),
+            ..RegisteredTypes::default()
+        };
+        types.contracts = contracts;
+        r.register_contracts(&D, id, service, &types, Placement::default(), require)
+    }
+
+    fn candidate_ids_for(r: &Registry, t: &str, pv: u32, rv: u32) -> Vec<String> {
+        match r.pick_target_for(&D, t, pv, rv, "").unwrap().1 {
+            Target::Candidates { candidates, .. } => candidates.into_iter().map(|c| c.id).collect(),
+            Target::Keyed(id) => panic!("keyed target {id}"),
+        }
+    }
+
+    #[test]
+    fn two_contract_versions_route_to_their_own_instances() {
+        let r = reg();
+        reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                1,
+                1,
+                r#"{"v":1}"#,
+                r#"{"r":1}"#,
+            )],
+            true,
+        )
+        .unwrap();
+        reg_contracts(
+            &r,
+            "b",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                2,
+                2,
+                r#"{"v":2}"#,
+                r#"{"r":2}"#,
+            )],
+            true,
+        )
+        .unwrap();
+
+        // Keyed: each contract's ring holds only its own instance.
+        let (_, t) = r
+            .pick_target_for(&D, "orders.PlaceOrder", 1, 1, "k")
+            .unwrap();
+        assert_eq!(t, Target::Keyed("a".to_string()));
+        let (_, t) = r
+            .pick_target_for(&D, "orders.PlaceOrder", 2, 2, "k")
+            .unwrap();
+        assert_eq!(t, Target::Keyed("b".to_string()));
+
+        // Unkeyed, scatter and stream all filter by the contract.
+        assert_eq!(candidate_ids_for(&r, "orders.PlaceOrder", 1, 1), ["a"]);
+        assert_eq!(candidate_ids_for(&r, "orders.PlaceOrder", 2, 2), ["b"]);
+        let ids: Vec<String> = r
+            .scatter_targets_for(&D, "orders.PlaceOrder", 1, 1)
+            .unwrap()
+            .targets
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, ["a"]);
+        let pool = r
+            .stream_candidates_for(&D, "orders.PlaceOrder", 2, 2)
+            .unwrap();
+        let ids: Vec<&str> = pool.candidates.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["b"]);
+
+        // A version nobody serves is unknown.
+        assert_eq!(
+            r.pick_target_for(&D, "orders.PlaceOrder", 3, 3, ""),
+            Err(PickError::UnknownType)
+        );
+    }
+
+    #[test]
+    fn a_conflicting_contract_schema_is_refused() {
+        let r = reg();
+        reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                1,
+                1,
+                r#"{"v":1}"#,
+                r#"{"r":1}"#,
+            )],
+            true,
+        )
+        .unwrap();
+        let err = reg_contracts(
+            &r,
+            "b",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                1,
+                1,
+                r#"{"v":2}"#,
+                r#"{"r":1}"#,
+            )],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RegisterError::ContractConflict {
+                type_name: "orders.PlaceOrder".into(),
+                reason: ContractConflictReason::DifferentSchema,
+            }
+        );
+        assert_eq!(r.service_of(&D, "b"), None, "the refusal is atomic");
+        // The same content from a second instance is idempotent, not a conflict.
+        reg_contracts(
+            &r,
+            "c",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                1,
+                1,
+                r#"{"v":1}"#,
+                r#"{"r":1}"#,
+            )],
+            true,
+        )
+        .unwrap();
+        assert_eq!(r.catalog()[0].instances.len(), 2);
+    }
+
+    #[test]
+    fn a_contract_is_required_or_optional_by_flag() {
+        let r = reg();
+        let err =
+            reg_contracts(&r, "a", "orders", &["orders.PlaceOrder"], vec![], true).unwrap_err();
+        assert_eq!(
+            err,
+            RegisterError::MissingContract {
+                type_name: "orders.PlaceOrder".into()
+            }
+        );
+        assert_eq!(r.service_of(&D, "a"), None);
+
+        // With the flag off a type without a contract registers name-only, stored as an implicit
+        // (1,1) with empty schemas.
+        reg_contracts(&r, "a", "orders", &["orders.PlaceOrder"], vec![], false).unwrap();
+        assert!(
+            r.pick(&D, "orders.PlaceOrder", "k").is_ok(),
+            "name-only routing"
+        );
+        let contract = &r.catalog()[0];
+        assert_eq!(
+            (contract.key.payload_version, contract.key.response_version),
+            (1, 1)
+        );
+        assert_eq!(contract.payload_schema, "");
+    }
+
+    #[test]
+    fn a_declared_version_of_zero_reads_as_one() {
+        let r = reg();
+        reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                0,
+                0,
+                r#"{"v":1}"#,
+                r#"{"r":1}"#,
+            )],
+            true,
+        )
+        .unwrap();
+        let versions: Vec<(u32, u32)> = r
+            .catalog()
+            .iter()
+            .map(|c| (c.key.payload_version, c.key.response_version))
+            .collect();
+        assert_eq!(versions, [(1, 1)], "0 reads as 1, no distinct contract");
+        assert!(r.pick_target_for(&D, "orders.PlaceOrder", 1, 1, "").is_ok());
+    }
+
+    #[test]
+    fn extra_duplicate_and_disagreeing_contracts_are_refused() {
+        let r = reg();
+        // Extra: a contract for a type this Register does not declare.
+        let err = reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract("orders.Other", 1, 1, r#"{"v":1}"#, r#"{"r":1}"#)],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RegisterError::UnknownContract {
+                type_name: "orders.Other".into()
+            }
+        );
+
+        // Duplicate: two contracts for one type.
+        let err = reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![
+                contract("orders.PlaceOrder", 1, 1, r#"{"v":1}"#, r#"{"r":1}"#),
+                contract("orders.PlaceOrder", 2, 2, r#"{"v":2}"#, r#"{"r":2}"#),
+            ],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RegisterError::ContractConflict {
+                type_name: "orders.PlaceOrder".into(),
+                reason: ContractConflictReason::Duplicate,
+            }
+        );
+
+        // Disagreeing: the type is a command, the contract says query.
+        let mut c = contract("orders.PlaceOrder", 1, 1, r#"{"v":1}"#, r#"{"r":1}"#);
+        c.kind = Kind::Query;
+        let err =
+            reg_contracts(&r, "a", "orders", &["orders.PlaceOrder"], vec![c], true).unwrap_err();
+        assert_eq!(
+            err,
+            RegisterError::ContractConflict {
+                type_name: "orders.PlaceOrder".into(),
+                reason: ContractConflictReason::Disagrees,
+            }
+        );
+        assert_eq!(r.service_of(&D, "a"), None);
+    }
+
+    #[test]
+    fn the_last_instance_strips_the_contract_and_the_number_is_reused() {
+        let r = reg();
+        let c11 = || contract("orders.PlaceOrder", 1, 1, r#"{"v":1}"#, r#"{"r":1}"#);
+        reg_contracts(&r, "a", "orders", &["orders.PlaceOrder"], vec![c11()], true).unwrap();
+        reg_contracts(&r, "b", "orders", &["orders.PlaceOrder"], vec![c11()], true).unwrap();
+        assert_eq!(r.catalog()[0].instances.len(), 2);
+
+        let t0 = Instant::now();
+        r.unregister(&D, "a", t0);
+        assert_eq!(
+            r.catalog()[0].instances.len(),
+            1,
+            "one instance still serves it"
+        );
+        r.unregister(&D, "b", t0);
+        assert!(
+            r.catalog().is_empty(),
+            "the last instance stripped the contract"
+        );
+        assert_eq!(
+            r.pick_target_for(&D, "orders.PlaceOrder", 1, 1, ""),
+            Err(PickError::UnknownType)
+        );
+
+        // The (1,1) number is reusable with different content.
+        reg_contracts(
+            &r,
+            "c",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                1,
+                1,
+                r#"{"v":9}"#,
+                r#"{"r":9}"#,
+            )],
+            true,
+        )
+        .unwrap();
+        assert_eq!(r.catalog()[0].payload_schema, r#"{"v":9}"#);
+    }
+
+    #[test]
+    fn a_shared_query_contract_serves_every_owner() {
+        let r = reg();
+        let mut c = contract("search.Find", 1, 1, r#"{"q":1}"#, r#"{"r":1}"#);
+        c.kind = Kind::Query;
+        c.shared = true;
+        r.register_contracts(
+            &D,
+            "a1",
+            "A",
+            &RegisteredTypes {
+                shared_query_types: s(&["search.Find"]),
+                contracts: vec![c.clone()],
+                ..RegisteredTypes::default()
+            },
+            Placement::default(),
+            true,
+        )
+        .unwrap();
+        r.register_contracts(
+            &D,
+            "b1",
+            "B",
+            &RegisteredTypes {
+                shared_query_types: s(&["search.Find"]),
+                contracts: vec![c],
+                ..RegisteredTypes::default()
+            },
+            Placement::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(candidate_ids_for(&r, "search.Find", 1, 1), ["a1", "b1"]);
+    }
+
+    #[test]
+    fn catalog_lists_contracts_with_kind_schemas_and_instances() {
+        let r = reg();
+        reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                1,
+                1,
+                r#"{"v":1}"#,
+                r#"{"r":1}"#,
+            )],
+            true,
+        )
+        .unwrap();
+        let mut q = contract("orders.FindOrder", 1, 2, r#"{"q":1}"#, r#"{"r":2}"#);
+        q.kind = Kind::Query;
+        r.register_contracts(
+            &D,
+            "b",
+            "orders",
+            &RegisteredTypes {
+                query_types: s(&["orders.FindOrder"]),
+                contracts: vec![q],
+                ..RegisteredTypes::default()
+            },
+            Placement::default(),
+            true,
+        )
+        .unwrap();
+
+        let cat = r.catalog();
+        assert_eq!(cat.len(), 2);
+        // Sorted by type name: FindOrder before PlaceOrder.
+        let query = &cat[0];
+        assert_eq!(query.key.type_name, "orders.FindOrder");
+        assert_eq!(query.kind, ContractKind::Query);
+        assert_eq!(query.payload_schema, r#"{"q":1}"#);
+        assert_eq!(query.instances, BTreeSet::from(["b".to_string()]));
+        let command = &cat[1];
+        assert_eq!(command.key.type_name, "orders.PlaceOrder");
+        assert_eq!(command.kind, ContractKind::Command);
+        assert_eq!(command.services, BTreeSet::from(["orders".to_string()]));
+        assert_eq!(command.payload_hash, schema_hash(r#"{"v":1}"#));
     }
 }
