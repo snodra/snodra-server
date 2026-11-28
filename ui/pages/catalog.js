@@ -25,8 +25,10 @@ function schemaBlock(label, schema, hash) {
     h('div', { class: 'schema-head' },
       h('strong', null, label),
       ' ',
-      h('code', { class: 'mono', title: hash || '' }, shortHash(hash) || 'no hash')),
-    h('pre', { class: 'payload' }, JSON.stringify(schema, null, 2)));
+      h('code', { class: 'mono', title: hash || null }, shortHash(hash) || 'no hash')),
+    schema === null || schema === undefined
+      ? h('p', { class: 'dim' }, 'The stored schema could not be read.')
+      : h('pre', { class: 'payload' }, JSON.stringify(schema, null, 2)));
 }
 
 export default {

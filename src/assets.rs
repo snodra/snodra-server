@@ -142,7 +142,15 @@ mod tests {
         let app = Assets::get("app.js").expect("app.js is embedded");
         let app = String::from_utf8_lossy(&app.data);
         assert!(app.contains("from './pages/catalog.js'"));
-        assert!(app.contains("  catalog,\n"));
+        let pages = app
+            .split("const PAGES = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("app.js lists its pages");
+        assert!(
+            pages.split(',').any(|p| p.trim() == "catalog"),
+            "catalog is not in PAGES: {pages}"
+        );
         let page = Assets::get("pages/catalog.js").expect("catalog.js is embedded");
         let page = String::from_utf8_lossy(&page.data);
         assert!(page.contains("id: 'catalog'"));
