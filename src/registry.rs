@@ -898,17 +898,29 @@ impl Registry {
         routing_key: &str,
     ) -> Result<(Kind, InstanceId), PickError> {
         let (kind, target) = self.pick_target(ctx, type_name, routing_key)?;
-        let id = match target {
-            Target::Keyed(id) => id,
-            Target::Candidates {
-                mut candidates,
-                rotation,
-            } => {
-                let i = rotation % candidates.len();
-                candidates.swap_remove(i).id
-            }
-        };
-        Ok((kind, id))
+        Ok((kind, choose_plain(target)))
+    }
+
+    /// The plain contract-aware choice: the ring for keyed commands, else round-robin over the
+    /// candidates serving the `(type, payload_version, response_version)` contract. A version of 0
+    /// reads as 1. This mirrors [`Registry::pick`] for callers without load information; the router
+    /// uses [`Registry::pick_target_for`] and its own tag-aware choice.
+    pub fn pick_for(
+        &self,
+        ctx: &ContextId,
+        type_name: &str,
+        payload_version: u32,
+        response_version: u32,
+        routing_key: &str,
+    ) -> Result<(Kind, InstanceId), PickError> {
+        let (kind, target) = self.pick_target_for(
+            ctx,
+            type_name,
+            payload_version,
+            response_version,
+            routing_key,
+        )?;
+        Ok((kind, choose_plain(target)))
     }
 
     /// The ring target of a keyed command, or every live instance of the owner (of every owner,
@@ -939,11 +951,7 @@ impl Registry {
                 .filter(|s| !s.instances.is_empty())
                 .ok_or_else(|| owner.no_live_instance())?;
             if kind == Kind::Command && !routing_key.is_empty() {
-                let hash = xxh64(format!("{service}:{routing_key}").as_bytes(), 0);
-                let id = svc
-                    .ring
-                    .lookup(hash)
-                    .cloned()
+                let id = ring_instance(&service, routing_key, &svc.ring)
                     .ok_or_else(|| owner.no_live_instance())?;
                 return Ok((kind, Target::Keyed(id)));
             }
@@ -951,8 +959,7 @@ impl Registry {
             if candidates.is_empty() {
                 return Err(owner.no_live_instance());
             }
-            let rotation = svc.rr;
-            svc.rr = svc.rr.wrapping_add(1);
+            let (candidates, rotation) = candidates_pool(candidates, &mut svc.rr);
             return Ok((
                 kind,
                 Target::Candidates {
@@ -962,7 +969,7 @@ impl Registry {
             ));
         }
         // A shared query type: one pool over every live owner, one rotation per type.
-        let mut candidates: Vec<Candidate> = owner
+        let candidates: Vec<Candidate> = owner
             .live_services()
             .filter_map(|s| services.get(s))
             .flat_map(|svc| candidates_of(svc, instances))
@@ -970,9 +977,7 @@ impl Registry {
         if candidates.is_empty() {
             return Err(owner.no_live_instance());
         }
-        candidates.sort_by(|a, b| a.id.cmp(&b.id));
-        let rotation = owner.rr;
-        owner.rr = owner.rr.wrapping_add(1);
+        let (candidates, rotation) = candidates_pool(candidates, &mut owner.rr);
         Ok((
             kind,
             Target::Candidates {
@@ -1033,6 +1038,27 @@ impl Registry {
         inner.types.get(type_name).is_some_and(|o| o.subscription)
     }
 
+    /// Whether the `(type, payload_version, response_version)` contract is a subscription type.
+    /// A version of 0 reads as 1. False for an unknown type or a contract no instance serves.
+    /// The router reads the contract's flag, so a type served in mode SUBSCRIPTION at one version
+    /// and not at another answers per contract.
+    pub fn is_subscription_type_for(
+        &self,
+        ctx: &ContextId,
+        type_name: &str,
+        payload_version: u32,
+        response_version: u32,
+    ) -> bool {
+        check_context(ctx);
+        let key = ContractKey {
+            type_name: type_name.to_string(),
+            payload_version: resolve_version(payload_version),
+            response_version: resolve_version(response_version),
+        };
+        let inner = self.inner.lock().unwrap();
+        inner.contracts.get(&key).is_some_and(|c| c.subscription)
+    }
+
     /// The candidates of a streaming query: like the unkeyed pool of [`Registry::pick_target`]
     /// (every live instance of the owner, or of every owner of a shared type, one rotation per
     /// type), but, as for [`Registry::scatter_targets`], only the instances that list the type
@@ -1062,7 +1088,7 @@ impl Registry {
                 .get(&c.id)
                 .is_some_and(|e| e.types.iter().any(|(t, _)| t == type_name))
         };
-        let mut candidates: Vec<Candidate> = owner
+        let candidates: Vec<Candidate> = owner
             .live_services()
             .filter_map(|s| services.get(s))
             .flat_map(|svc| candidates_of(svc, instances))
@@ -1071,18 +1097,13 @@ impl Registry {
         if candidates.is_empty() {
             return Err(owner.no_live_instance());
         }
-        candidates.sort_by(|a, b| a.id.cmp(&b.id));
-        let rotation = if owner.shared {
-            let rotation = owner.rr;
-            owner.rr = owner.rr.wrapping_add(1);
-            rotation
+        let (candidates, rotation) = if owner.shared {
+            candidates_pool(candidates, &mut owner.rr)
         } else {
             let svc = services
                 .get_mut(&owner.first_service())
                 .ok_or_else(|| owner.no_live_instance())?;
-            let rotation = svc.rr;
-            svc.rr = svc.rr.wrapping_add(1);
-            rotation
+            candidates_pool(candidates, &mut svc.rr)
         };
         Ok(StreamPool {
             kind,
@@ -1121,21 +1142,15 @@ impl Registry {
         let kind = contract.kind;
         if !contract.shared && kind == Kind::Command && !routing_key.is_empty() {
             let service = contract.first_service();
-            let hash = xxh64(format!("{service}:{routing_key}").as_bytes(), 0);
-            let id = contract
-                .ring
-                .lookup(hash)
-                .cloned()
+            let id = ring_instance(&service, routing_key, &contract.ring)
                 .ok_or(PickError::UnknownType)?;
             return Ok((kind, Target::Keyed(id)));
         }
-        let mut candidates = contract_candidates(contract, instances);
+        let candidates = contract_candidates(contract, instances);
         if candidates.is_empty() {
             return Err(PickError::UnknownType);
         }
-        candidates.sort_by(|a, b| a.id.cmp(&b.id));
-        let rotation = contract.rr;
-        contract.rr = contract.rr.wrapping_add(1);
+        let (candidates, rotation) = candidates_pool(candidates, &mut contract.rr);
         Ok((
             kind,
             Target::Candidates {
@@ -1205,13 +1220,11 @@ impl Registry {
             ..
         } = &mut *inner;
         let contract = contracts.get_mut(&key).ok_or(PickError::UnknownType)?;
-        let mut candidates = contract_candidates(contract, instances);
+        let candidates = contract_candidates(contract, instances);
         if candidates.is_empty() {
             return Err(PickError::UnknownType);
         }
-        candidates.sort_by(|a, b| a.id.cmp(&b.id));
-        let rotation = contract.rr;
-        contract.rr = contract.rr.wrapping_add(1);
+        let (candidates, rotation) = candidates_pool(candidates, &mut contract.rr);
         Ok(StreamPool {
             kind: contract.kind,
             subscription: contract.subscription,
@@ -1422,6 +1435,42 @@ fn contract_candidates(
             })
         })
         .collect()
+}
+
+/// The ring instance of a keyed command: `{service}:{routing_key}` hashed over `ring`. `None`
+/// when the ring holds no live instance.
+fn ring_instance(service: &str, routing_key: &str, ring: &Ring) -> Option<InstanceId> {
+    let hash = xxh64(format!("{service}:{routing_key}").as_bytes(), 0);
+    ring.lookup(hash).cloned()
+}
+
+/// Reads and advances a round-robin counter, returning the value before the advance.
+fn take_rotation(rr: &mut usize) -> usize {
+    let rotation = *rr;
+    *rr = rr.wrapping_add(1);
+    rotation
+}
+
+/// Sorts the candidates by id and pairs them with a fresh rotation: the unkeyed pool of one type.
+fn candidates_pool(mut candidates: Vec<Candidate>, rr: &mut usize) -> (Vec<Candidate>, usize) {
+    candidates.sort_by(|a, b| a.id.cmp(&b.id));
+    let rotation = take_rotation(rr);
+    (candidates, rotation)
+}
+
+/// The plain round-robin choice from a target (the ring instance, or one candidate): the choice
+/// [`Registry::pick`] and [`Registry::pick_for`] share for callers without load information.
+fn choose_plain(target: Target) -> InstanceId {
+    match target {
+        Target::Keyed(id) => id,
+        Target::Candidates {
+            mut candidates,
+            rotation,
+        } => {
+            let i = rotation % candidates.len();
+            candidates.swap_remove(i).id
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2698,5 +2747,73 @@ mod tests {
         assert_eq!(command.kind, ContractKind::Command);
         assert_eq!(command.services, BTreeSet::from(["orders".to_string()]));
         assert_eq!(command.payload_hash, schema_hash(r#"{"v":1}"#));
+    }
+
+    #[test]
+    fn subscription_is_reported_only_for_the_contract_version() {
+        let r = reg();
+        let mut c = contract("q.W", 1, 1, r#"{"q":1}"#, r#"{"r":1}"#);
+        c.kind = Kind::Query;
+        c.subscription = true;
+        r.register_contracts(
+            &D,
+            "a",
+            "A",
+            &RegisteredTypes {
+                query_types: s(&["q.W"]),
+                subscription_query_types: s(&["q.W"]),
+                contracts: vec![c],
+                ..RegisteredTypes::default()
+            },
+            Placement::default(),
+            true,
+        )
+        .unwrap();
+
+        assert!(r.is_subscription_type(&D, "q.W"));
+        assert!(r.is_subscription_type_for(&D, "q.W", 1, 1));
+        assert!(
+            !r.is_subscription_type_for(&D, "q.W", 2, 2),
+            "a type subscribed at (1,1) is not reported for (2,2)"
+        );
+        assert!(r.is_subscription_type_for(&D, "q.W", 0, 0), "0 reads as 1");
+        assert!(!r.is_subscription_type_for(&D, "q.Nope", 1, 1));
+    }
+
+    #[test]
+    fn pick_for_round_robins_over_the_contract_instances() {
+        let r = reg();
+        let c11 = contract("orders.PlaceOrder", 1, 1, r#"{"v":1}"#, r#"{"r":1}"#);
+        reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![c11.clone()],
+            true,
+        )
+        .unwrap();
+        reg_contracts(&r, "b", "orders", &["orders.PlaceOrder"], vec![c11], true).unwrap();
+
+        // Both instances serve (1,1): the plain choice round-robins over them.
+        assert_eq!(
+            r.pick_for(&D, "orders.PlaceOrder", 1, 1, "").unwrap(),
+            (Kind::Command, "a".to_string())
+        );
+        assert_eq!(
+            r.pick_for(&D, "orders.PlaceOrder", 1, 1, "").unwrap(),
+            (Kind::Command, "b".to_string())
+        );
+        // A keyed command is sticky on the contract's ring.
+        let first = r.pick_for(&D, "orders.PlaceOrder", 1, 1, "k").unwrap();
+        assert_eq!(
+            first,
+            r.pick_for(&D, "orders.PlaceOrder", 1, 1, "k").unwrap()
+        );
+        // A version nobody serves is unknown.
+        assert_eq!(
+            r.pick_for(&D, "orders.PlaceOrder", 2, 2, ""),
+            Err(PickError::UnknownType)
+        );
     }
 }
