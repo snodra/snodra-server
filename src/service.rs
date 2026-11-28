@@ -165,23 +165,30 @@ fn handled_types(catalog: bool, reg: &Register) -> Vec<String> {
         .collect()
 }
 
+/// The key of a declared contract, a version of 0 read as 1.
+fn contract_key(c: &MessageContract) -> ContractKey {
+    ContractKey {
+        type_name: c.r#type.clone(),
+        payload_version: c.payload_version.max(1),
+        response_version: c.response_version.max(1),
+    }
+}
+
+fn event_key(e: &EventContract) -> EventKey {
+    EventKey {
+        type_name: e.r#type.clone(),
+        payload_version: e.payload_version.max(1),
+    }
+}
+
 /// Why a schema document was refused, without the document: the reason and the versions (a
 /// protobuf version of 0 reads as 1), ready for a `Status::invalid_argument` message.
 fn contract_schema_error(c: &MessageContract, err: &CatalogError) -> Status {
-    Status::invalid_argument(format!(
-        "contract {} (payload {}, response {}): {err}",
-        c.r#type,
-        c.payload_version.max(1),
-        c.response_version.max(1)
-    ))
+    Status::invalid_argument(format!("{}: {err}", contract_key(c)))
 }
 
 fn event_schema_error(e: &EventContract, err: &CatalogError) -> Status {
-    Status::invalid_argument(format!(
-        "event contract {} (payload {}): {err}",
-        e.r#type,
-        e.payload_version.max(1)
-    ))
+    Status::invalid_argument(format!("{}: {err}", event_key(e)))
 }
 
 /// Parses and validates the contracts and events a `Register` declares: each schema is
@@ -198,10 +205,8 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
             ContractKind::Query => Kind::Query,
             ContractKind::Unspecified => {
                 return Err(Status::invalid_argument(format!(
-                    "contract {} (payload {}, response {}) has no kind",
-                    c.r#type,
-                    c.payload_version.max(1),
-                    c.response_version.max(1)
+                    "{} has no kind: a contract is a command or a query",
+                    contract_key(c)
                 )));
             }
         };
@@ -1458,7 +1463,7 @@ mod tests {
                 status.message()
             );
             assert!(
-                status.message().contains("payload 1, response 1"),
+                status.message().contains("(payload 1, response 1)"),
                 "{}",
                 status.message()
             );
@@ -1546,7 +1551,7 @@ mod tests {
             status.message()
         );
         assert!(
-            status.message().contains("payload 1, response 1"),
+            status.message().contains("(payload 1, response 1)"),
             "{}",
             status.message()
         );
@@ -1687,8 +1692,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         let m = status.message();
-        assert!(m.contains("event contract orders.OrderPlaced"), "{m}");
-        assert!(m.contains("payload 1"), "{m}");
+        assert!(m.contains("event orders.OrderPlaced (payload 1)"), "{m}");
         assert!(!m.contains("response"), "{m}");
         assert!(m.contains("different schema"), "{m}");
         assert_eq!(registry.service_of(&ctx.context, "i2"), None);
@@ -1714,10 +1718,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         let m = status.message();
-        assert!(
-            m.contains("event contract orders.OrderPlaced (payload 2)"),
-            "{m}"
-        );
+        assert!(m.contains("event orders.OrderPlaced (payload 2)"), "{m}");
         assert!(m.contains("more than once"), "{m}");
         assert!(registry.events().is_empty());
     }

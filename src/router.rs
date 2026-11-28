@@ -62,6 +62,7 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use crate::auth::{AuthMode, Authorizer};
+use crate::catalog::versions_label;
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::control::{Control, Timeouts};
@@ -655,10 +656,6 @@ fn request_versions(catalog: bool, req: &Request) -> (u32, u32) {
     contract_versions(&req.headers).unwrap_or((1, 1))
 }
 
-fn versions_label((payload, response): (u32, u32)) -> String {
-    format!("payload {payload} response {response}")
-}
-
 /// The answer for a contract no live instance serves: the requested versions and the versions
 /// that are live for the type, never a schema.
 fn unserved_contract_message(
@@ -668,12 +665,12 @@ fn unserved_contract_message(
 ) -> String {
     let live = live
         .iter()
-        .map(|v| versions_label(*v))
+        .map(|&(payload, response)| versions_label(payload, response))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
         "no handler for {type_name} {}; live: {live}",
-        versions_label(requested)
+        versions_label(requested.0, requested.1)
     )
 }
 
@@ -4490,7 +4487,7 @@ mod tests {
         let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
         assert_eq!(
             msg,
-            "no handler for orders.Place payload 1 response 1; live: payload 2 response 2"
+            "no handler for orders.Place (payload 1, response 1); live: (payload 2, response 2)"
         );
         assert_eq!(f.router.in_flight(), 0);
         assert!(forwarded(f.rx.get_mut("new").unwrap()).is_empty());
@@ -4508,7 +4505,7 @@ mod tests {
         let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
         assert_eq!(
             msg,
-            "no handler for orders.Place payload 1 response 2; live: payload 1 response 1, payload 2 response 2"
+            "no handler for orders.Place (payload 1, response 2); live: (payload 1, response 1), (payload 2, response 2)"
         );
     }
 
@@ -4756,7 +4753,7 @@ mod tests {
             assert_eq!(
                 msg,
                 format!(
-                    "no handler for {type_name} payload 1 response 1; live: payload 2 response 2"
+                    "no handler for {type_name} (payload 1, response 1); live: (payload 2, response 2)"
                 )
             );
         }
@@ -4786,7 +4783,7 @@ mod tests {
             assert_eq!(
                 msg,
                 format!(
-                    "no handler for {type_name} payload 1 response 2; live: payload 1 response 1, payload 2 response 2"
+                    "no handler for {type_name} (payload 1, response 2); live: (payload 1, response 1), (payload 2, response 2)"
                 )
             );
         }

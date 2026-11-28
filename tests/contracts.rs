@@ -99,7 +99,7 @@ async fn a_malformed_or_oversized_schema_is_refused() {
         status.message()
     );
     assert!(
-        status.message().contains("payload 1, response 1"),
+        status.message().contains("(payload 1, response 1)"),
         "{}",
         status.message()
     );

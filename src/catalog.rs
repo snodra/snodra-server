@@ -36,6 +36,23 @@ pub struct ContractKey {
     pub response_version: u32,
 }
 
+impl fmt::Display for ContractKey {
+    /// `type (payload N, response M)`: how every message names a contract.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {}",
+            self.type_name,
+            versions_label(self.payload_version, self.response_version)
+        )
+    }
+}
+
+/// `(payload N, response M)`: a pair of contract versions, as every message spells it.
+pub fn versions_label(payload_version: u32, response_version: u32) -> String {
+    format!("(payload {payload_version}, response {response_version})")
+}
+
 /// One live command or query contract, as the catalogue shows it: the type and versions, the
 /// canonical JSON Schema of the payload and of the response, their SHA-256 digests, and the
 /// services and instances serving it.
@@ -57,6 +74,17 @@ pub struct Contract {
 pub struct EventKey {
     pub type_name: String,
     pub payload_version: u32,
+}
+
+impl fmt::Display for EventKey {
+    /// `event type (payload N)`: how every message names an event contract.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "event {} (payload {})",
+            self.type_name, self.payload_version
+        )
+    }
 }
 
 /// One live event contract, as the catalogue shows it.

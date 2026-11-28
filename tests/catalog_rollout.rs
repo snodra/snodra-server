@@ -170,7 +170,7 @@ async fn two_versions_of_one_type_route_exactly_and_the_last_instance_strips_its
     assert_eq!(e.code, ErrorCode::NoHandler as i32);
     assert!(
         e.message
-            .contains("live: payload 1 response 1, payload 2 response 2"),
+            .contains("live: (payload 1, response 1), (payload 2, response 2)"),
         "{}",
         e.message
     );
@@ -221,7 +221,7 @@ async fn two_versions_of_one_type_route_exactly_and_the_last_instance_strips_its
     assert_eq!(e.code, ErrorCode::NoHandler as i32);
     assert!(
         e.message.contains(&format!(
-            "no handler for {TYPE} payload 1 response 1; live: payload 2 response 2"
+            "no handler for {TYPE} (payload 1, response 1); live: (payload 2, response 2)"
         )),
         "{}",
         e.message

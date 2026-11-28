@@ -237,7 +237,8 @@ pub enum RegisterError {
 }
 
 /// The contract a [`RegisterError::ContractConflict`] is about, with its resolved versions (a
-/// protobuf version of 0 already reads as 1).
+/// protobuf version of 0 already reads as 1). It displays as `T (payload N, response M)`, or
+/// `event T (payload N)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictingContract {
     /// A command or query contract.
@@ -262,16 +263,8 @@ impl ConflictingContract {
 impl fmt::Display for ConflictingContract {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Message(k) => write!(
-                f,
-                "contract {} (payload {}, response {})",
-                k.type_name, k.payload_version, k.response_version
-            ),
-            Self::Event(k) => write!(
-                f,
-                "event contract {} (payload {})",
-                k.type_name, k.payload_version
-            ),
+            Self::Message(k) => k.fmt(f),
+            Self::Event(k) => k.fmt(f),
         }
     }
 }
@@ -351,12 +344,12 @@ impl fmt::Display for RegisterError {
             ),
             Self::UnknownContract { key } => write!(
                 f,
-                "contract {} (payload {}, response {}) names a type that is not declared as a command or query",
-                key.type_name, key.payload_version, key.response_version
+                "{key} names a type that is not declared as a command or query"
             ),
-            Self::MissingContract { type_name } => {
-                write!(f, "type {type_name} is declared without a contract")
-            }
+            Self::MissingContract { type_name } => write!(
+                f,
+                "type {type_name} is declared without a contract; this hub's catalogue requires one contract per handled type (upgrade the library or set SNODRA_SERVER_CATALOG=off)"
+            ),
             Self::ContractConflict { contract, reason } => match reason {
                 ContractConflictReason::Duplicate if contract.is_event() => write!(
                     f,
@@ -2850,6 +2843,59 @@ mod tests {
     }
 
     #[test]
+    fn every_register_error_names_a_contract_as_type_payload_response() {
+        let key = |t: &str, p: u32, r: u32| ContractKey {
+            type_name: t.into(),
+            payload_version: p,
+            response_version: r,
+        };
+        assert_eq!(
+            RegisterError::UnknownContract {
+                key: key("orders.Other", 2, 3)
+            }
+            .to_string(),
+            "orders.Other (payload 2, response 3) names a type that is not declared as a command or query"
+        );
+        let conflict = |reason| {
+            RegisterError::ContractConflict {
+                contract: ConflictingContract::Message(key("orders.Place", 2, 3)),
+                reason,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            conflict(ContractConflictReason::Duplicate),
+            "orders.Place (payload 2, response 3) is declared more than once: a type has one contract"
+        );
+        assert_eq!(
+            conflict(ContractConflictReason::Disagrees),
+            "orders.Place (payload 2, response 3) disagrees with its declared kind, shared or subscription flag"
+        );
+        assert_eq!(
+            conflict(ContractConflictReason::DifferentSchema),
+            "orders.Place (payload 2, response 3) already has a live definition with a different schema; a changed schema needs a new version"
+        );
+        let event = RegisterError::ContractConflict {
+            contract: ConflictingContract::Event(EventKey {
+                type_name: "orders.Placed".into(),
+                payload_version: 4,
+            }),
+            reason: ContractConflictReason::Duplicate,
+        };
+        assert_eq!(
+            event.to_string(),
+            "event orders.Placed (payload 4) is declared more than once: an event type has one contract"
+        );
+        assert_eq!(
+            RegisterError::MissingContract {
+                type_name: "orders.Place".into()
+            }
+            .to_string(),
+            "type orders.Place is declared without a contract; this hub's catalogue requires one contract per handled type (upgrade the library or set SNODRA_SERVER_CATALOG=off)"
+        );
+    }
+
+    #[test]
     fn only_an_exclusive_command_contract_has_a_ring() {
         let r = reg();
         let mut types = RegisteredTypes {
@@ -3350,7 +3396,7 @@ mod tests {
         }
         .to_string();
         assert!(
-            message.contains("contract orders.PlaceOrder (payload 3, response 2)"),
+            message.starts_with("orders.PlaceOrder (payload 3, response 2) "),
             "{message}"
         );
         let event = RegisterError::ContractConflict {
@@ -3362,7 +3408,7 @@ mod tests {
         }
         .to_string();
         assert!(
-            event.contains("event contract orders.OrderPlaced (payload 4)"),
+            event.starts_with("event orders.OrderPlaced (payload 4) "),
             "{event}"
         );
         assert!(!event.contains("response"), "{event}");

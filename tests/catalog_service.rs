@@ -237,12 +237,9 @@ async fn get_of_an_unserved_version_is_not_found() {
             .await
             .unwrap_err();
         assert_eq!(status.code(), Code::NotFound, "{payload}/{response}");
-        assert!(status.message().contains("orders.GetOrder"));
-        assert!(
-            status.message().contains(&payload.to_string())
-                && status.message().contains(&response.to_string()),
-            "{}",
-            status.message()
+        assert_eq!(
+            status.message(),
+            format!("no live contract orders.GetOrder (payload {payload}, response {response})")
         );
     }
 }

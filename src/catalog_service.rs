@@ -90,10 +90,7 @@ impl Catalog for CatalogService {
         };
         match self.registry.contract(&key) {
             Some(contract) => Ok(Response::new(entry(contract))),
-            None => Err(Status::not_found(format!(
-                "no live contract for {} with payload version {} and response version {}",
-                key.type_name, key.payload_version, key.response_version
-            ))),
+            None => Err(Status::not_found(format!("no live contract {key}"))),
         }
     }
 }
