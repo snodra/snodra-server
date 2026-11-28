@@ -56,7 +56,12 @@ impl Catalog for CatalogService {
         request: Request<ListCatalogRequest>,
     ) -> Result<Response<ListCatalogResponse>, Status> {
         self.authorize(&request).await?;
-        let entries: Vec<CatalogEntry> = self.registry.catalog().into_iter().map(entry).collect();
+        let entries: Vec<CatalogEntry> = self
+            .registry
+            .catalog_unhashed()
+            .into_iter()
+            .map(entry)
+            .collect();
         debug!(entries = entries.len(), "catalog listed");
         Ok(Response::new(ListCatalogResponse { entries }))
     }
@@ -75,12 +80,7 @@ impl Catalog for CatalogService {
             payload_version: wanted.payload_version.max(1),
             response_version: wanted.response_version.max(1),
         };
-        match self
-            .registry
-            .catalog()
-            .into_iter()
-            .find(|contract| contract.key == key)
-        {
+        match self.registry.contract(&key) {
             Some(contract) => Ok(Response::new(entry(contract))),
             None => Err(Status::not_found(format!(
                 "no live contract for {} with payload version {} and response version {}",

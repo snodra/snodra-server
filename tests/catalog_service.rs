@@ -355,3 +355,100 @@ async fn permissive_serves_an_unauthenticated_catalog_call() {
     assert_eq!(entries.len(), 2);
     assert!(catalog.get(get("orders.GetOrder", 2, 1)).await.is_ok());
 }
+
+mod mtls {
+    use std::path::PathBuf;
+
+    use super::*;
+    use common::{ClientSpec, Pki, start_hub_with_http};
+    use snodra_server::client::{ClientIdentity, Target, Trust};
+    use snodra_server::tls::ClientAuthMode;
+
+    const ACL: &str = "[[service]]\nname = \"orders\"\nhandle = [\"orders.*\"]\n";
+
+    struct TlsHub {
+        addr: SocketAddr,
+        dir: TempDir,
+        server_ca: PathBuf,
+        clients: Pki,
+    }
+
+    async fn start() -> TlsHub {
+        let dir = TempDir::new();
+        let server = Pki::new("hub CA");
+        let (server_ca, cert, key) = server.write(&dir, "hub");
+        let clients = Pki::new("client CA");
+        let client_ca = dir.write("client-ca.pem", &clients.ca_pem);
+        let acl = dir.write("acl.toml", ACL);
+        let config = Config {
+            tls_cert: Some(cert),
+            tls_key: Some(key),
+            tls_client_ca: Some(client_ca),
+            tls_client_auth: Some(ClientAuthMode::Required),
+            ..auth_config(AuthMode::Enforce, &acl)
+        };
+        let (addr, _) = start_hub_with_http(config).await;
+        TlsHub {
+            addr,
+            dir,
+            server_ca,
+            clients,
+        }
+    }
+
+    impl TlsHub {
+        fn identity(&self, name: &str, spec: &ClientSpec) -> (PathBuf, PathBuf) {
+            let (cert, key) = self.clients.client(spec);
+            (
+                self.dir.write(&format!("{name}-cert.pem"), &cert),
+                self.dir.write(&format!("{name}-key.pem"), &key),
+            )
+        }
+
+        async fn catalog(&self, id: &(PathBuf, PathBuf)) -> CatalogClient<Channel> {
+            let target = Target {
+                address: self.addr.to_string(),
+                tls: Some(Trust::Ca(self.server_ca.clone())),
+                identity: Some(ClientIdentity::new(id.0.clone(), id.1.clone())),
+            };
+            CatalogClient::new(target.connect().await.unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn enforce_serves_a_certificate_whose_service_has_a_table_and_refuses_others() {
+        let hub = start().await;
+        let orders_id = hub.identity("orders", &ClientSpec::service("orders"));
+        let client = FakeClient::connect_mtls(
+            hub.addr,
+            &hub.server_ca,
+            Some((orders_id.0.as_path(), orders_id.1.as_path())),
+        )
+        .await
+        .unwrap();
+        let mut orders = client;
+        let id = orders.instance_id.clone();
+        orders.send_raw_register(register(&id, None)).await;
+        orders.expect_ack().await;
+
+        let entries = hub
+            .catalog(&orders_id)
+            .await
+            .list(ListCatalogRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .entries;
+        assert_eq!(entries.len(), 2);
+
+        // A certificate whose service has no table, or that names none: UNAUTHENTICATED.
+        for spec in [ClientSpec::service("nobody"), ClientSpec::default()] {
+            let other = hub.identity("other", &spec);
+            let mut catalog = hub.catalog(&other).await;
+            let status = catalog.list(ListCatalogRequest {}).await.unwrap_err();
+            assert_eq!(status.code(), Code::Unauthenticated);
+            let status = catalog.get(get("orders.GetOrder", 2, 1)).await.unwrap_err();
+            assert_eq!(status.code(), Code::Unauthenticated);
+        }
+    }
+}

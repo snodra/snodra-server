@@ -1501,25 +1501,30 @@ impl Registry {
 
     /// Every live command and query contract, sorted by type, then payload version, then response
     /// version. The catalogue API reads this snapshot; a contract with no instance is stripped.
+    /// The hashes are computed after the registry lock is released.
     pub fn catalog(&self) -> Vec<Contract> {
+        self.catalog_unhashed()
+            .into_iter()
+            .map(with_hashes)
+            .collect()
+    }
+
+    /// [`Registry::catalog`] without the schema hashes (empty strings), for readers that never
+    /// send them, such as the gRPC `Catalog` service.
+    pub fn catalog_unhashed(&self) -> Vec<Contract> {
         let inner = self.inner.lock().unwrap();
         inner
             .contracts
             .iter()
-            .map(|(key, c)| Contract {
-                key: key.clone(),
-                kind: match c.kind {
-                    Kind::Command => ContractKind::Command,
-                    Kind::Query => ContractKind::Query,
-                },
-                payload_schema: c.payload_schema.clone(),
-                response_schema: c.response_schema.clone(),
-                payload_hash: schema_hash(&c.payload_schema),
-                response_hash: schema_hash(&c.response_schema),
-                services: c.instances.values().cloned().collect(),
-                instances: c.instances.keys().cloned().collect(),
-            })
+            .map(|(key, c)| snapshot_of(key, c))
             .collect()
+    }
+
+    /// The live contract with exactly this key, without the schema hashes (empty strings): one
+    /// map lookup under the lock, nothing else is copied.
+    pub fn contract(&self, key: &ContractKey) -> Option<Contract> {
+        let inner = self.inner.lock().unwrap();
+        inner.contracts.get(key).map(|c| snapshot_of(key, c))
     }
 
     /// Why a contract-aware pick found no instance, read under one lock: the
@@ -1552,19 +1557,48 @@ impl Registry {
     /// Every live event contract, sorted by type, then payload version. The catalogue API reads
     /// this snapshot; an event with no consumer is stripped.
     pub fn events(&self) -> Vec<EventEntry> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .events
-            .iter()
-            .map(|(key, e)| EventEntry {
-                key: key.clone(),
-                payload_schema: e.payload_schema.clone(),
-                payload_hash: schema_hash(&e.payload_schema),
-                services: e.instances.values().cloned().collect(),
-                instances: e.instances.keys().cloned().collect(),
-            })
-            .collect()
+        let mut events: Vec<EventEntry> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .events
+                .iter()
+                .map(|(key, e)| EventEntry {
+                    key: key.clone(),
+                    payload_schema: e.payload_schema.clone(),
+                    payload_hash: String::new(),
+                    services: e.instances.values().cloned().collect(),
+                    instances: e.instances.keys().cloned().collect(),
+                })
+                .collect()
+        };
+        for event in &mut events {
+            event.payload_hash = schema_hash(&event.payload_schema);
+        }
+        events
     }
+}
+
+/// A copy of the contract `c` under `key`, its hashes left empty.
+fn snapshot_of(key: &ContractKey, c: &ContractEntry) -> Contract {
+    Contract {
+        key: key.clone(),
+        kind: match c.kind {
+            Kind::Command => ContractKind::Command,
+            Kind::Query => ContractKind::Query,
+        },
+        payload_schema: c.payload_schema.clone(),
+        response_schema: c.response_schema.clone(),
+        payload_hash: String::new(),
+        response_hash: String::new(),
+        services: c.instances.values().cloned().collect(),
+        instances: c.instances.keys().cloned().collect(),
+    }
+}
+
+fn with_hashes(mut contract: Contract) -> Contract {
+    contract.payload_hash = schema_hash(&contract.payload_schema);
+    contract.response_hash = schema_hash(&contract.response_schema);
+    contract
 }
 
 /// The instances of `svc` that are routing targets (registered with at least one type), sorted.
@@ -2981,6 +3015,42 @@ mod tests {
         assert_eq!(command.kind, ContractKind::Command);
         assert_eq!(command.services, BTreeSet::from(["orders".to_string()]));
         assert_eq!(command.payload_hash, schema_hash(r#"{"v":1}"#));
+    }
+
+    #[test]
+    fn one_contract_is_read_by_its_exact_key_and_the_unhashed_snapshot_has_no_hashes() {
+        let r = reg();
+        reg_contracts(
+            &r,
+            "a",
+            "orders",
+            &["orders.PlaceOrder"],
+            vec![contract(
+                "orders.PlaceOrder",
+                1,
+                1,
+                r#"{"v":1}"#,
+                r#"{"r":1}"#,
+            )],
+            true,
+        )
+        .unwrap();
+        let key = |pv, rv| ContractKey {
+            type_name: "orders.PlaceOrder".into(),
+            payload_version: pv,
+            response_version: rv,
+        };
+        let one = r.contract(&key(1, 1)).expect("live");
+        assert_eq!(one.payload_schema, r#"{"v":1}"#);
+        assert_eq!(one.instances, BTreeSet::from(["a".to_string()]));
+        assert!(one.payload_hash.is_empty() && one.response_hash.is_empty());
+        assert!(r.contract(&key(2, 1)).is_none());
+        assert!(r.contract(&key(1, 2)).is_none());
+        let unhashed = r.catalog_unhashed();
+        assert_eq!(unhashed, [one]);
+        let hashed = r.catalog();
+        assert_eq!(hashed[0].payload_hash, schema_hash(r#"{"v":1}"#));
+        assert_eq!(hashed[0].response_hash, schema_hash(r#"{"r":1}"#));
     }
 
     #[test]
