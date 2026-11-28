@@ -12,12 +12,13 @@ use snodra_server::config::Config;
 use snodra_server::proto::catalog_client::CatalogClient;
 use snodra_server::proto::{
     ContractKind, ErrorCode, EventContract, GetCatalogRequest, ListCatalogRequest, MessageContract,
-    Register, RequestKind, client_message, server_message,
+    Register, RequestKind, RequestMode, client_message, server_message,
 };
 use tonic::Code;
 
 const SHORT: Duration = Duration::from_millis(1500);
 const TYPE: &str = "orders.PlaceOrder";
+const QUERY: &str = "search.FindOrders";
 const V1_PAYLOAD: &[u8] = br#"{"properties":{"id":{"type":"string"}},"type":"object"}"#;
 const V1_RESPONSE: &[u8] = br#"{"type":"object"}"#;
 const V2_PAYLOAD: &[u8] =
@@ -318,8 +319,8 @@ async fn with_the_catalogue_off_contracts_and_version_headers_are_ignored() {
     c.expect_ack().await;
     let mut sender = FakeClient::register(grpc, "web", &[], &[]).await;
 
-    // Routing is name-only: whatever the headers say, every instance of the type is a candidate.
-    let mut hits = [0usize; 3];
+    // Whatever the headers say, even garbage, a unary request is served. Which instance answers
+    // depends on load and tags, so only the success is asserted.
     for (n, headers) in [
         vec![],
         vec![
@@ -329,7 +330,6 @@ async fn with_the_catalogue_off_contracts_and_version_headers_are_ignored() {
         vec![("snodra-schema-version", "9")],
         vec![("snodra-schema-version", "not a number")],
         vec![("snodra-response-schema-version", "0")],
-        vec![],
     ]
     .into_iter()
     .enumerate()
@@ -342,14 +342,80 @@ async fn with_the_catalogue_off_contracts_and_version_headers_are_ignored() {
             r = received(&mut c) => (2, r),
         };
         assert_eq!(handler, id);
-        hits[idx] += 1;
-        let target = [&a, &b, &c][idx];
-        answer(target, &mut sender, &id).await;
+        answer([&a, &b, &c][idx], &mut sender, &id).await;
     }
-    assert!(
-        hits.iter().all(|h| *h > 0),
-        "every instance of the type is a candidate: {hits:?}"
-    );
+
+    // A scatter-gather and a stream with an invalid version header are served too: the headers
+    // are ignored, so the gather reaches every instance of the query and the stream one of them.
+    let mut f1 = FakeClient::register(grpc, "search", &[], &[QUERY]).await;
+    let mut f2 = FakeClient::register(grpc, "search", &[], &[QUERY]).await;
+    let versions = ("snodra-schema-version", "not a number");
+    let query = |id: &str, mode: RequestMode| {
+        let mut m = FakeClient::request(id, RequestKind::Query, QUERY, "", 2_000);
+        if let Some(client_message::Message::Request(r)) = m.message.as_mut() {
+            r.mode = mode as i32;
+            r.initial_credit = 8;
+            r.headers.insert(versions.0.into(), versions.1.into());
+        }
+        m
+    };
+    sender
+        .tx
+        .send(query("g-bad", RequestMode::ScatterGather))
+        .await
+        .unwrap();
+    for finder in [&mut f1, &mut f2] {
+        let id = received(finder).await;
+        finder
+            .tx
+            .send(FakeClient::reply_ok(&id, b"{}"))
+            .await
+            .unwrap();
+    }
+    let (mut parts, mut ended) = (0, false);
+    while !ended {
+        match sender.next_within(SHORT).await.unwrap().unwrap().message {
+            Some(server_message::Message::Part(p)) => {
+                assert!(p.error.is_none(), "{p:?}");
+                parts += 1;
+            }
+            Some(server_message::Message::End(e)) => {
+                assert!(e.error.is_none(), "{e:?}");
+                ended = true;
+            }
+            other => panic!("expected a part or the end, got {other:?}"),
+        }
+    }
+    assert_eq!(parts, 2, "the gather reached both instances");
+
+    sender
+        .tx
+        .send(query("s-bad", RequestMode::Streaming))
+        .await
+        .unwrap();
+    let (idx, id) = tokio::select! {
+        r = received(&mut f1) => (0, r),
+        r = received(&mut f2) => (1, r),
+    };
+    let finder = if idx == 0 { &f1 } else { &f2 };
+    finder
+        .tx
+        .send(FakeClient::part_ok(&id, 1, b"{}"))
+        .await
+        .unwrap();
+    finder.tx.send(FakeClient::end(&id, None)).await.unwrap();
+    let mut got_part = false;
+    loop {
+        match sender.next_within(SHORT).await.unwrap().unwrap().message {
+            Some(server_message::Message::Part(_)) => got_part = true,
+            Some(server_message::Message::End(e)) => {
+                assert!(e.error.is_none(), "{e:?}");
+                break;
+            }
+            other => panic!("expected a part or the end, got {other:?}"),
+        }
+    }
+    assert!(got_part, "the stream delivered its part");
 
     // The catalogue does not exist on this hub.
     let (status, body) = json(http, "/api/v1/catalog").await;
