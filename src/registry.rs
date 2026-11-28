@@ -19,7 +19,7 @@
 //! - a scatter-gather query goes to every live instance of every owner that lists the type
 //!   ([`Registry::scatter_targets`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -216,19 +216,61 @@ pub enum RegisterError {
         owner: String,
         owner_subscription: bool,
     },
-    /// A contract names a type this `Register` does not declare as a command or query.
+    /// A contract names a type this `Register` does not declare as a command or query. `key`
+    /// carries the contract's resolved versions.
     UnknownContract {
-        type_name: String,
+        key: ContractKey,
     },
     /// `require_contracts` is set and a declared type has no contract.
     MissingContract {
         type_name: String,
     },
-    /// A contract was refused: see [`ContractConflictReason`] for which.
+    /// A contract or event contract was refused: `contract` names it with its resolved versions
+    /// and [`ContractConflictReason`] says why.
     ContractConflict {
-        type_name: String,
+        contract: ConflictingContract,
         reason: ContractConflictReason,
     },
+}
+
+/// The contract a [`RegisterError::ContractConflict`] is about, with its resolved versions (a
+/// protobuf version of 0 already reads as 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictingContract {
+    /// A command or query contract.
+    Message(ContractKey),
+    /// An event contract.
+    Event(EventKey),
+}
+
+impl ConflictingContract {
+    pub fn type_name(&self) -> &str {
+        match self {
+            Self::Message(k) => &k.type_name,
+            Self::Event(k) => &k.type_name,
+        }
+    }
+
+    pub fn is_event(&self) -> bool {
+        matches!(self, Self::Event(_))
+    }
+}
+
+impl fmt::Display for ConflictingContract {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(k) => write!(
+                f,
+                "contract {} (payload {}, response {})",
+                k.type_name, k.payload_version, k.response_version
+            ),
+            Self::Event(k) => write!(
+                f,
+                "event contract {} (payload {})",
+                k.type_name, k.payload_version
+            ),
+        }
+    }
 }
 
 /// Why a contract was refused ([`RegisterError::ContractConflict`]).
@@ -304,24 +346,30 @@ impl fmt::Display for RegisterError {
                     "a query type, not a subscription type"
                 }
             ),
-            Self::UnknownContract { type_name } => write!(
+            Self::UnknownContract { key } => write!(
                 f,
-                "type {type_name} has a contract but is not declared as a command or query"
+                "contract {} (payload {}, response {}) names a type that is not declared as a command or query",
+                key.type_name, key.payload_version, key.response_version
             ),
             Self::MissingContract { type_name } => {
                 write!(f, "type {type_name} is declared without a contract")
             }
-            Self::ContractConflict { type_name, reason } => match reason {
-                ContractConflictReason::Duplicate => {
-                    write!(f, "type {type_name} has more than one contract")
-                }
+            Self::ContractConflict { contract, reason } => match reason {
+                ContractConflictReason::Duplicate if contract.is_event() => write!(
+                    f,
+                    "{contract} is declared more than once: an event type has one contract"
+                ),
+                ContractConflictReason::Duplicate => write!(
+                    f,
+                    "{contract} is declared more than once: a type has one contract"
+                ),
                 ContractConflictReason::Disagrees => write!(
                     f,
-                    "type {type_name}'s contract disagrees with its declared kind, shared or subscription flag"
+                    "{contract} disagrees with its declared kind, shared or subscription flag"
                 ),
                 ContractConflictReason::DifferentSchema => write!(
                     f,
-                    "type {type_name} already has a live contract with a different schema"
+                    "{contract} already has a live definition with a different schema; a changed schema needs a new version"
                 ),
             },
         }
@@ -776,30 +824,26 @@ impl Registry {
         }
         // (key, kind, shared, subscription, payload_schema, response_schema)
         let mut contracts: Vec<(ContractKey, Kind, bool, bool, String, String)> = Vec::new();
-        let mut contracted: HashMap<&str, ()> = HashMap::new();
+        let mut contracted: HashSet<&str> = HashSet::new();
         for c in &types.contracts {
-            let (kind, is_shared, is_subscription) = match declared.get(c.key.type_name.as_str()) {
-                Some(&flags) => flags,
-                None => {
-                    return Err(RegisterError::UnknownContract {
-                        type_name: c.key.type_name.clone(),
-                    });
-                }
-            };
-            if c.kind != kind || c.shared != is_shared || c.subscription != is_subscription {
-                return Err(RegisterError::ContractConflict {
-                    type_name: c.key.type_name.clone(),
-                    reason: ContractConflictReason::Disagrees,
-                });
-            }
             let key = ContractKey {
                 type_name: c.key.type_name.clone(),
                 payload_version: resolve_version(c.key.payload_version),
                 response_version: resolve_version(c.key.response_version),
             };
-            if contracted.insert(c.key.type_name.as_str(), ()).is_some() {
+            let (kind, is_shared, is_subscription) = match declared.get(c.key.type_name.as_str()) {
+                Some(&flags) => flags,
+                None => return Err(RegisterError::UnknownContract { key }),
+            };
+            if c.kind != kind || c.shared != is_shared || c.subscription != is_subscription {
                 return Err(RegisterError::ContractConflict {
-                    type_name: c.key.type_name.clone(),
+                    contract: ConflictingContract::Message(key),
+                    reason: ContractConflictReason::Disagrees,
+                });
+            }
+            if !contracted.insert(c.key.type_name.as_str()) {
+                return Err(RegisterError::ContractConflict {
+                    contract: ConflictingContract::Message(key),
                     reason: ContractConflictReason::Duplicate,
                 });
             }
@@ -814,7 +858,7 @@ impl Registry {
         }
         if require_contracts {
             for (t, _, _, _) in &wanted {
-                if !contracted.contains_key(t.as_str()) {
+                if !contracted.contains(t.as_str()) {
                     return Err(RegisterError::MissingContract {
                         type_name: (*t).clone(),
                     });
@@ -824,7 +868,7 @@ impl Registry {
             // Catalogue off: a declared type without a contract is stored as an implicit (1,1)
             // with empty schemas; name-only routing keeps working.
             for (t, kind, is_shared, is_subscription) in &wanted {
-                if !contracted.contains_key(t.as_str()) {
+                if !contracted.contains(t.as_str()) {
                     contracts.push((
                         ContractKey {
                             type_name: (*t).clone(),
@@ -847,7 +891,7 @@ impl Registry {
                     || live.response_schema != *response_schema)
             {
                 return Err(RegisterError::ContractConflict {
-                    type_name: key.type_name.clone(),
+                    contract: ConflictingContract::Message(key.clone()),
                     reason: ContractConflictReason::DifferentSchema,
                 });
             }
@@ -856,15 +900,15 @@ impl Registry {
         // as 1, one contract per event type, and a live event with the same key but different
         // content is refused as a whole.
         let mut events: Vec<(EventKey, String)> = Vec::new();
-        let mut seen_events: HashMap<&str, ()> = HashMap::new();
+        let mut seen_events: HashSet<&str> = HashSet::new();
         for e in &types.events {
             let key = EventKey {
                 type_name: e.key.type_name.clone(),
                 payload_version: resolve_version(e.key.payload_version),
             };
-            if seen_events.insert(e.key.type_name.as_str(), ()).is_some() {
+            if !seen_events.insert(e.key.type_name.as_str()) {
                 return Err(RegisterError::ContractConflict {
-                    type_name: key.type_name.clone(),
+                    contract: ConflictingContract::Event(key),
                     reason: ContractConflictReason::Duplicate,
                 });
             }
@@ -872,7 +916,7 @@ impl Registry {
                 && live.payload_schema != e.payload_schema
             {
                 return Err(RegisterError::ContractConflict {
-                    type_name: key.type_name.clone(),
+                    contract: ConflictingContract::Event(key),
                     reason: ContractConflictReason::DifferentSchema,
                 });
             }
@@ -2583,7 +2627,11 @@ mod tests {
         assert_eq!(
             err,
             RegisterError::ContractConflict {
-                type_name: "orders.PlaceOrder".into(),
+                contract: ConflictingContract::Message(ContractKey {
+                    type_name: "orders.PlaceOrder".into(),
+                    payload_version: 1,
+                    response_version: 1,
+                }),
                 reason: ContractConflictReason::DifferentSchema,
             }
         );
@@ -2678,7 +2726,11 @@ mod tests {
         assert_eq!(
             err,
             RegisterError::UnknownContract {
-                type_name: "orders.Other".into()
+                key: ContractKey {
+                    type_name: "orders.Other".into(),
+                    payload_version: 1,
+                    response_version: 1,
+                }
             }
         );
 
@@ -2698,7 +2750,11 @@ mod tests {
         assert_eq!(
             err,
             RegisterError::ContractConflict {
-                type_name: "orders.PlaceOrder".into(),
+                contract: ConflictingContract::Message(ContractKey {
+                    type_name: "orders.PlaceOrder".into(),
+                    payload_version: 2,
+                    response_version: 2,
+                }),
                 reason: ContractConflictReason::Duplicate,
             }
         );
@@ -2711,7 +2767,11 @@ mod tests {
         assert_eq!(
             err,
             RegisterError::ContractConflict {
-                type_name: "orders.PlaceOrder".into(),
+                contract: ConflictingContract::Message(ContractKey {
+                    type_name: "orders.PlaceOrder".into(),
+                    payload_version: 1,
+                    response_version: 1,
+                }),
                 reason: ContractConflictReason::Disagrees,
             }
         );
@@ -2999,7 +3059,10 @@ mod tests {
         assert_eq!(
             err,
             RegisterError::ContractConflict {
-                type_name: "orders.OrderPlaced".into(),
+                contract: ConflictingContract::Event(EventKey {
+                    type_name: "orders.OrderPlaced".into(),
+                    payload_version: 1,
+                }),
                 reason: ContractConflictReason::DifferentSchema,
             }
         );
@@ -3013,5 +3076,100 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.events()[0].instances.len(), 2);
+    }
+
+    #[test]
+    fn two_event_contracts_for_one_type_in_a_register_are_refused() {
+        let r = reg();
+        for (second_version, shown) in [(1, 1), (2, 2)] {
+            let err = reg_events(
+                &r,
+                "a",
+                "orders",
+                vec![
+                    event("orders.OrderPlaced", 1, r#"{"orderId":"string"}"#),
+                    event(
+                        "orders.OrderPlaced",
+                        second_version,
+                        r#"{"orderId":"string"}"#,
+                    ),
+                ],
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                RegisterError::ContractConflict {
+                    contract: ConflictingContract::Event(EventKey {
+                        type_name: "orders.OrderPlaced".into(),
+                        payload_version: shown,
+                    }),
+                    reason: ContractConflictReason::Duplicate,
+                }
+            );
+            assert_eq!(r.service_of(&D, "a"), None);
+            assert!(r.events().is_empty(), "the refusal is atomic");
+        }
+    }
+
+    #[test]
+    fn an_event_shared_by_two_services_outlives_one_consumer() {
+        let r = reg();
+        let payload = r#"{"orderId":"string"}"#;
+        reg_events(
+            &r,
+            "a",
+            "orders",
+            vec![event("orders.OrderPlaced", 1, payload)],
+        )
+        .unwrap();
+        reg_events(
+            &r,
+            "b",
+            "billing",
+            vec![event("orders.OrderPlaced", 1, payload)],
+        )
+        .unwrap();
+        let events = r.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].services,
+            BTreeSet::from(["orders".to_string(), "billing".to_string()])
+        );
+        r.unregister(&D, "a", Instant::now());
+        let events = r.events();
+        assert_eq!(events.len(), 1, "still listed while one consumer remains");
+        assert_eq!(events[0].services, BTreeSet::from(["billing".to_string()]));
+        r.unregister(&D, "b", Instant::now());
+        assert!(r.events().is_empty(), "stripped with the last consumer");
+    }
+
+    #[test]
+    fn conflict_messages_name_the_contract_or_event_and_its_versions() {
+        let message = RegisterError::ContractConflict {
+            contract: ConflictingContract::Message(ContractKey {
+                type_name: "orders.PlaceOrder".into(),
+                payload_version: 3,
+                response_version: 2,
+            }),
+            reason: ContractConflictReason::Duplicate,
+        }
+        .to_string();
+        assert!(
+            message.contains("contract orders.PlaceOrder (payload 3, response 2)"),
+            "{message}"
+        );
+        let event = RegisterError::ContractConflict {
+            contract: ConflictingContract::Event(EventKey {
+                type_name: "orders.OrderPlaced".into(),
+                payload_version: 4,
+            }),
+            reason: ContractConflictReason::DifferentSchema,
+        }
+        .to_string();
+        assert!(
+            event.contains("event contract orders.OrderPlaced (payload 4)"),
+            "{event}"
+        );
+        assert!(!event.contains("response"), "{event}");
     }
 }

@@ -33,8 +33,8 @@ use crate::context::ContextId;
 use crate::mtls::PeerCertificate;
 use crate::proto::hub_server::Hub;
 use crate::proto::{
-    ClientMessage, ContractKind, Heartbeat, Register, ServerMessage, TopologyRequest,
-    TopologyResponse, client_message, server_message,
+    ClientMessage, ContractKind, EventContract, Heartbeat, MessageContract, Register,
+    ServerMessage, TopologyRequest, TopologyResponse, client_message, server_message,
 };
 use crate::protocol;
 use crate::registry::{
@@ -168,22 +168,22 @@ fn handled_types(reg: &Register) -> Vec<String> {
     types
 }
 
-/// Why a schema document was refused, without the document: the reason and the versions, ready for
-/// a `Status::invalid_argument` message.
-fn contract_schema_error(
-    type_name: &str,
-    payload_version: u32,
-    response_version: u32,
-    err: &CatalogError,
-) -> Status {
+/// Why a schema document was refused, without the document: the reason and the versions (a
+/// protobuf version of 0 reads as 1), ready for a `Status::invalid_argument` message.
+fn contract_schema_error(c: &MessageContract, err: &CatalogError) -> Status {
     Status::invalid_argument(format!(
-        "contract {type_name} (payload {payload_version}, response {response_version}): {err}"
+        "contract {} (payload {}, response {}): {err}",
+        c.r#type,
+        c.payload_version.max(1),
+        c.response_version.max(1)
     ))
 }
 
-fn event_schema_error(type_name: &str, payload_version: u32, err: &CatalogError) -> Status {
+fn event_schema_error(e: &EventContract, err: &CatalogError) -> Status {
     Status::invalid_argument(format!(
-        "event contract {type_name} (payload {payload_version}): {err}"
+        "event contract {} (payload {}): {err}",
+        e.r#type,
+        e.payload_version.max(1)
     ))
 }
 
@@ -201,17 +201,17 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
             ContractKind::Query => Kind::Query,
             ContractKind::Unspecified => {
                 return Err(Status::invalid_argument(format!(
-                    "contract {} has no kind",
-                    c.r#type
+                    "contract {} (payload {}, response {}) has no kind",
+                    c.r#type,
+                    c.payload_version.max(1),
+                    c.response_version.max(1)
                 )));
             }
         };
-        let payload_schema = canonical_json(&c.payload_schema).map_err(|e| {
-            contract_schema_error(&c.r#type, c.payload_version, c.response_version, &e)
-        })?;
-        let response_schema = canonical_json(&c.response_schema).map_err(|e| {
-            contract_schema_error(&c.r#type, c.payload_version, c.response_version, &e)
-        })?;
+        let payload_schema =
+            canonical_json(&c.payload_schema).map_err(|e| contract_schema_error(c, &e))?;
+        let response_schema =
+            canonical_json(&c.response_schema).map_err(|e| contract_schema_error(c, &e))?;
         contracts.push(RegisteredContract {
             key: ContractKey {
                 type_name: c.r#type.clone(),
@@ -232,8 +232,8 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
                 "event contract has no type: a consumer must name the event type it registers",
             ));
         }
-        let payload_schema = canonical_json(&e.payload_schema)
-            .map_err(|err| event_schema_error(&e.r#type, e.payload_version, &err))?;
+        let payload_schema =
+            canonical_json(&e.payload_schema).map_err(|err| event_schema_error(e, &err))?;
         events.push(RegisteredEvent {
             key: EventKey {
                 type_name: e.r#type.clone(),
@@ -403,27 +403,9 @@ impl StreamCtx {
                 warn!(error = %e, service = %reg.service_name, instance = %reg.instance_id, "register rejected");
                 Err(match e {
                     RegisterError::ContractConflict {
-                        type_name,
                         reason: ContractConflictReason::DifferentSchema,
-                    } => {
-                        // The conflicting versions are this Register's, read from its contracts:
-                        // a catalogue-on registration names every type exactly once.
-                        let versions = reg
-                            .contracts
-                            .iter()
-                            .find(|c| c.r#type == type_name)
-                            .map(|c| {
-                                format!(
-                                    " (payload {}, response {})",
-                                    c.payload_version.max(1),
-                                    c.response_version.max(1)
-                                )
-                            })
-                            .unwrap_or_default();
-                        Status::failed_precondition(format!(
-                            "type {type_name}{versions} already has a live contract with a different schema"
-                        ))
-                    }
+                        ..
+                    } => Status::failed_precondition(e.to_string()),
                     RegisterError::DuplicateTypeAcrossKinds { .. }
                     | RegisterError::SharedAndExclusive { .. }
                     | RegisterError::SubscriptionNotAQuery { .. }
@@ -974,7 +956,6 @@ async fn run_stream(
 mod tests {
     use super::*;
     use crate::auth::{Acl, AuthStatus, Principal, digest_of, hash_token};
-    use crate::proto::{EventContract, MessageContract};
     use crate::session::SessionMeta;
     use crate::telemetry::test_support::test_metrics;
 
@@ -1319,7 +1300,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------------------
-    // Contract and event registration (Task 4)
+    // Contract and event registration
 
     #[test]
     fn handled_types_derive_from_the_contracts() {
@@ -1582,6 +1563,68 @@ mod tests {
         assert!(events[0].instances.contains("i1"));
         // The last consumer strips it.
         registry.unregister(&ctx.context, "i1", Instant::now());
+        assert!(registry.events().is_empty());
+    }
+
+    #[test]
+    fn an_event_schema_conflict_is_failed_precondition_naming_the_event_and_version() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let event = |schema: &[u8]| EventContract {
+            r#type: "orders.OrderPlaced".into(),
+            payload_version: 0,
+            payload_schema: schema.to_vec(),
+            schema_override: false,
+        };
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let first = register_with("i1", "orders", vec![], vec![event(br#"{"a":1}"#)]);
+        let types = validated_registration(&first).unwrap();
+        assert!(matches!(
+            ctx.register(token, &first, &types, &Placement::default()),
+            Some(Ok(()))
+        ));
+
+        let token2 = open_session(&ctx, &sessions, "i2", "billing");
+        let second = register_with("i2", "billing", vec![], vec![event(br#"{"a":2}"#)]);
+        let types2 = validated_registration(&second).unwrap();
+        let status = ctx
+            .register(token2, &second, &types2, &Placement::default())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let m = status.message();
+        assert!(m.contains("event contract orders.OrderPlaced"), "{m}");
+        assert!(m.contains("payload 1"), "{m}");
+        assert!(!m.contains("response"), "{m}");
+        assert!(m.contains("different schema"), "{m}");
+        assert_eq!(registry.service_of(&ctx.context, "i2"), None);
+        assert_eq!(registry.events().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_event_contracts_are_invalid_argument() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let event = |version: u32| EventContract {
+            r#type: "orders.OrderPlaced".into(),
+            payload_version: version,
+            payload_schema: br#"{"a":1}"#.to_vec(),
+            schema_override: false,
+        };
+        let reg = register_with("i1", "orders", vec![], vec![event(1), event(2)]);
+        let types = validated_registration(&reg).unwrap();
+        let status = ctx
+            .register(token, &reg, &types, &Placement::default())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let m = status.message();
+        assert!(
+            m.contains("event contract orders.OrderPlaced (payload 2)"),
+            "{m}"
+        );
+        assert!(m.contains("more than once"), "{m}");
         assert!(registry.events().is_empty());
     }
 
