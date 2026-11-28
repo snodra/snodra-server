@@ -103,6 +103,29 @@ async fn a_malformed_or_oversized_schema_is_refused() {
         "{}",
         status.message()
     );
+    assert!(
+        status.message().contains("is not valid JSON"),
+        "{}",
+        status.message()
+    );
+
+    let deep = format!("{}0{}", "{\"a\":".repeat(200), "}".repeat(200));
+    let mut too_deep = FakeClient::connect(addr).await;
+    let id = too_deep.instance_id.clone();
+    too_deep
+        .send_raw_register(register_with_contract(
+            &id,
+            "orders",
+            message_contract("orders.PlaceOrder", deep.as_bytes(), br#"{"r":1}"#),
+        ))
+        .await;
+    let status = too_deep.expect_closed().await;
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("nested deeper than 100 levels"),
+        "{}",
+        status.message()
+    );
 
     let over = format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_SCHEMA_BYTES - 7));
     let mut oversized = FakeClient::connect(addr).await;

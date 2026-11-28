@@ -76,7 +76,9 @@ pub enum CatalogError {
     TooLarge,
     /// The document is nested deeper than [`MAX_SCHEMA_DEPTH`].
     TooDeep,
-    /// The document is not a JSON object (or is not JSON at all).
+    /// The document is not valid JSON.
+    NotJson,
+    /// The document is valid JSON whose top level is not an object.
     NotAnObject,
 }
 
@@ -85,7 +87,8 @@ impl fmt::Display for CatalogError {
         match self {
             Self::TooLarge => write!(f, "schema document is larger than 64 KiB"),
             Self::TooDeep => write!(f, "schema document is nested deeper than 100 levels"),
-            Self::NotAnObject => write!(f, "schema document is not a JSON object"),
+            Self::NotJson => write!(f, "schema document is not valid JSON"),
+            Self::NotAnObject => write!(f, "schema document's top level is not a JSON object"),
         }
     }
 }
@@ -97,12 +100,44 @@ pub fn canonical_json(bytes: &[u8]) -> Result<String, CatalogError> {
     if bytes.len() > MAX_SCHEMA_BYTES {
         return Err(CatalogError::TooLarge);
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| CatalogError::NotAnObject)?;
+    if bracket_depth(bytes) > MAX_SCHEMA_DEPTH {
+        return Err(CatalogError::TooDeep);
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| CatalogError::NotJson)?;
     if !value.is_object() {
         return Err(CatalogError::NotAnObject);
     }
     let sorted = sort_value(value, 1)?;
     Ok(serde_json::to_string(&sorted).expect("a parsed JSON value always serialises"))
+}
+
+/// The deepest nesting of `{` and `[` outside strings, counted without parsing, so a document far
+/// past the parser's own recursion limit is still measured. A closing bracket never takes the depth
+/// below zero (the parser refuses such a document anyway).
+fn bracket_depth(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for &b in bytes {
+        if in_string {
+            match (escaped, b) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 /// Recursively sorts the object keys of `value`, rejecting documents nested deeper than
@@ -187,14 +222,40 @@ mod tests {
     }
 
     #[test]
-    fn non_object_is_not_an_object() {
+    fn a_document_far_past_the_parser_limit_is_still_too_deep() {
+        // serde_json's own recursion limit is 128: both sides of it are TooDeep, not NotJson.
+        for depth in [127, 128, 200, 5000] {
+            assert_eq!(
+                canonical_json(&nested(depth)),
+                Err(CatalogError::TooDeep),
+                "depth {depth}"
+            );
+        }
+        let objects = format!("{}0{}", "{\"a\":".repeat(200), "}".repeat(200));
+        assert_eq!(
+            canonical_json(objects.as_bytes()),
+            Err(CatalogError::TooDeep)
+        );
+    }
+
+    #[test]
+    fn brackets_inside_strings_do_not_count_toward_depth() {
+        let text = format!(
+            "{{\"a\":\"{}\",\"b\":\"\\\"{}\"}}",
+            "[".repeat(500),
+            "{".repeat(500)
+        );
+        assert!(canonical_json(text.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_top_level_that_is_not_an_object_is_not_an_object() {
         for doc in [
             &b"[]"[..],
             &b"42"[..],
             &b"\"x\""[..],
             &b"null"[..],
             &b"true"[..],
-            &b"{not json"[..],
         ] {
             assert_eq!(
                 canonical_json(doc),
@@ -202,6 +263,36 @@ mod tests {
                 "{doc:?}"
             );
         }
+    }
+
+    #[test]
+    fn malformed_input_is_not_json() {
+        for doc in [
+            &b"{not json"[..],
+            &b""[..],
+            &b"{\"a\":1"[..],
+            &b"{\"a\":1}}"[..],
+            &b"}{"[..],
+            &[0xff, 0xfe][..],
+        ] {
+            assert_eq!(canonical_json(doc), Err(CatalogError::NotJson), "{doc:?}");
+        }
+    }
+
+    #[test]
+    fn the_messages_tell_the_three_refusals_apart() {
+        assert_eq!(
+            CatalogError::NotJson.to_string(),
+            "schema document is not valid JSON"
+        );
+        assert_eq!(
+            CatalogError::NotAnObject.to_string(),
+            "schema document's top level is not a JSON object"
+        );
+        assert_eq!(
+            CatalogError::TooDeep.to_string(),
+            "schema document is nested deeper than 100 levels"
+        );
     }
 
     #[test]

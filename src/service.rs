@@ -1425,10 +1425,24 @@ mod tests {
 
     #[test]
     fn a_malformed_or_oversized_schema_is_refused() {
-        for (payload, response) in [
-            (&b"not json"[..], &br#"{"r":1}"#[..]),
-            (&br#"[]"#[..], &br#"{"r":1}"#[..]),
-            (&br#"{"v":1}"#[..], &b"[]"[..]),
+        let deep = format!("{}0{}", "{\"a\":".repeat(200), "}".repeat(200));
+        for (payload, response, reason) in [
+            (&b"not json"[..], &br#"{"r":1}"#[..], "is not valid JSON"),
+            (
+                &br#"[]"#[..],
+                &br#"{"r":1}"#[..],
+                "top level is not a JSON object",
+            ),
+            (
+                &br#"{"v":1}"#[..],
+                &b"[]"[..],
+                "top level is not a JSON object",
+            ),
+            (
+                deep.as_bytes(),
+                &br#"{"r":1}"#[..],
+                "nested deeper than 100 levels",
+            ),
         ] {
             let reg = register_with(
                 "i1",
@@ -1448,11 +1462,7 @@ mod tests {
                 "{}",
                 status.message()
             );
-            assert!(
-                status.message().contains("not a JSON object"),
-                "{}",
-                status.message()
-            );
+            assert!(status.message().contains(reason), "{}", status.message());
         }
         // Oversized: a 64 KiB document is accepted, one byte more is refused.
         let exact = format!(
