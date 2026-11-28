@@ -28,6 +28,17 @@ service Hub {
   rpc Topology(TopologyRequest) returns (TopologyResponse);
 }
 
+// Read-only view of the live schema catalogue: the contract every connected instance declared for
+// the types it handles, with the JSON Schema of each payload and response. Served beside Hub on the
+// same port, for tooling; the dashboard reads the same snapshot over HTTP. Never contains payloads
+// or headers.
+service Catalog {
+  // Every live contract, commands and queries.
+  rpc List(ListCatalogRequest) returns (ListCatalogResponse);
+  // One live contract, matched by type and versions; NOT_FOUND when no instance serves it.
+  rpc Get(GetCatalogRequest) returns (CatalogEntry);
+}
+
 // Everything a service instance can send to the hub.
 message ClientMessage {
   oneof message {
@@ -141,6 +152,66 @@ message Register {
   // anything (see RequestMode). The initial request "<id>#0" is the hub's own and reaches the
   // handler as usual.
   repeated string subscription_query_types = 14;
+  // The contract of each handled command and query type: its payload and response versions and
+  // their JSON Schemas (see MessageContract). A type listed in command_types or query_types must
+  // have exactly one contract here; its kind, shared and subscription flags must agree with those
+  // lists. A contract is (type, payload_version, response_version); an absent version reads as 1.
+  // The hub never parses a payload; it reads only the schemas and the reserved headers
+  // (snodra-schema-version and snodra-response-schema-version).
+  repeated MessageContract contracts = 15;
+  // The contract of each event type this instance consumes: its payload version and JSON Schema
+  // (see EventContract). Events are catalogued only; the hub never routes them.
+  repeated EventContract event_contracts = 16;
+}
+
+// The kind of a handled type in a contract. A contract's kind is COMMAND or QUERY; events carry
+// their own EventContract and never use this enum.
+enum ContractKind {
+  // A value this hub does not know reads as this.
+  CONTRACT_KIND_UNSPECIFIED = 0;
+  // Exactly one handler, side effects.
+  CONTRACT_KIND_COMMAND = 1;
+  // Read only.
+  CONTRACT_KIND_QUERY = 2;
+}
+
+// The contract one instance declares for one command or query type it handles: the payload and
+// response versions and the JSON Schema of each document. A contract is
+// (type, payload_version, response_version); an absent version reads as 1. The hub never parses a
+// payload: it stores the schemas for the catalogue and matches requests by the two reserved
+// headers, never by content. The schema is a UTF-8 JSON Schema document (2020-12).
+message MessageContract {
+  // Fully qualified type name, for example "orders.PlaceOrder".
+  string type = 1;
+  // Command or query; must agree with the list the type appears in.
+  ContractKind kind = 2;
+  // Registered through Register.shared_query_types: many services may own it.
+  bool shared = 3;
+  // Registered through Register.subscription_query_types: served in mode SUBSCRIPTION only.
+  bool subscription = 4;
+  // The payload (request message) version; absent reads as 1.
+  uint32 payload_version = 5;
+  // The response (reply message) version; absent reads as 1.
+  uint32 response_version = 6;
+  // JSON Schema of the payload, UTF-8.
+  bytes payload_schema = 7;
+  // JSON Schema of the response, UTF-8.
+  bytes response_schema = 8;
+  // True when the schema is a checked-in override rather than generated from the message type.
+  bool schema_override = 9;
+}
+
+// The contract one instance declares for one event type it consumes. Events have no response and
+// are never routed through the hub; they are catalogued so the dashboard can show their schema.
+message EventContract {
+  // Fully qualified event type name, for example "orders.OrderPlaced".
+  string type = 1;
+  // The event payload version; absent reads as 1.
+  uint32 payload_version = 2;
+  // JSON Schema of the event payload, UTF-8.
+  bytes payload_schema = 3;
+  // True when the schema is a checked-in override rather than generated from the message type.
+  bool schema_override = 4;
 }
 
 // Flow control: the sender may receive `count` more forwarded requests. Clients return one permit
@@ -797,4 +868,43 @@ message TopologyTotals {
   uint32 in_flight = 5;
   // Requests waiting in per-instance queues, all instances.
   uint32 queued = 6;
+}
+
+// One live command or query contract, as the catalogue shows it: the type, its versions, both
+// JSON Schemas and the services and instances serving it. Never contains payloads or headers.
+message CatalogEntry {
+  // Fully qualified type name.
+  string type = 1;
+  // Command or query.
+  ContractKind kind = 2;
+  // The payload (request message) version.
+  uint32 payload_version = 3;
+  // The response (reply message) version.
+  uint32 response_version = 4;
+  // JSON Schema of the payload, UTF-8.
+  bytes payload_schema = 5;
+  // JSON Schema of the response, UTF-8.
+  bytes response_schema = 6;
+  // Every service serving this contract, sorted.
+  repeated string services = 7;
+  // Every instance serving this contract, sorted.
+  repeated string instances = 8;
+}
+
+// Request for the whole live catalogue. Carries no parameters.
+message ListCatalogRequest {}
+
+message ListCatalogResponse {
+  // Every live contract, sorted by type name, then payload version, then response version.
+  repeated CatalogEntry entries = 1;
+}
+
+// Request for one live contract, matched by type and versions.
+message GetCatalogRequest {
+  // Fully qualified type name.
+  string type = 1;
+  // The payload version to match; absent reads as 1.
+  uint32 payload_version = 2;
+  // The response version to match; absent reads as 1.
+  uint32 response_version = 3;
 }
