@@ -7,6 +7,8 @@ use serde_json::Value;
 
 use crate::catalog::{Contract, EventEntry};
 use crate::proto::ContractKind;
+use crate::registry::{ConflictingContract, SchemaConflict};
+use crate::topology::ClockAnchor;
 
 /// One command or query contract.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -42,6 +44,55 @@ pub struct EventView {
     pub instances: Vec<String>,
 }
 
+/// One recent refusal of a `Register` whose contract clashed with a live one of a different
+/// schema. It names the contract, who was refused and who serves the live one, and carries no
+/// schema or hash.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictView {
+    /// Epoch milliseconds.
+    pub at_ms: i64,
+    /// `contract` or `event`.
+    pub kind: &'static str,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub payload_version: u32,
+    /// Absent for an event, which has no response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_version: Option<u32>,
+    /// The refused service and instance.
+    pub service: String,
+    pub instance: String,
+    /// The services serving the live contract.
+    pub live_services: Vec<String>,
+}
+
+impl ConflictView {
+    pub fn of(conflict: &SchemaConflict, anchor: &ClockAnchor) -> Self {
+        let (kind, type_name, payload_version, response_version) = match &conflict.contract {
+            ConflictingContract::Message(k) => (
+                "contract",
+                k.type_name.clone(),
+                k.payload_version,
+                Some(k.response_version),
+            ),
+            ConflictingContract::Event(k) => {
+                ("event", k.type_name.clone(), k.payload_version, None)
+            }
+        };
+        Self {
+            at_ms: anchor.to_epoch_ms(conflict.at),
+            kind,
+            type_name,
+            payload_version,
+            response_version,
+            service: conflict.service.clone(),
+            instance: conflict.instance.clone(),
+            live_services: conflict.live_services.clone(),
+        }
+    }
+}
+
 /// The whole catalogue, or the part of it for one type.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CatalogView {
@@ -49,6 +100,9 @@ pub struct CatalogView {
     pub enabled: bool,
     pub entries: Vec<EntryView>,
     pub events: Vec<EventView>,
+    /// The most recent schema conflicts, newest first (at most 20); empty when there are none and
+    /// with the catalogue off.
+    pub conflicts: Vec<ConflictView>,
 }
 
 /// A stored schema is canonical JSON the catalogue already validated; one that somehow is not
@@ -104,6 +158,7 @@ impl CatalogView {
             enabled: true,
             entries,
             events,
+            conflicts: Vec::new(),
         }
     }
 
@@ -113,7 +168,14 @@ impl CatalogView {
             enabled: false,
             entries: Vec::new(),
             events: Vec::new(),
+            conflicts: Vec::new(),
         }
+    }
+
+    /// The view with its recent schema conflicts.
+    pub fn with_conflicts(mut self, conflicts: Vec<ConflictView>) -> Self {
+        self.conflicts = conflicts;
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -259,12 +321,18 @@ mod tests {
     #[test]
     fn an_empty_catalogue_is_two_empty_lists() {
         let json = serde_json::to_string(&CatalogView::of(&[], &[])).unwrap();
-        assert_eq!(json, r#"{"enabled":true,"entries":[],"events":[]}"#);
+        assert_eq!(
+            json,
+            r#"{"enabled":true,"entries":[],"events":[],"conflicts":[]}"#
+        );
     }
 
     #[test]
     fn a_disabled_catalogue_says_so() {
         let json = serde_json::to_string(&CatalogView::disabled()).unwrap();
-        assert_eq!(json, r#"{"enabled":false,"entries":[],"events":[]}"#);
+        assert_eq!(
+            json,
+            r#"{"enabled":false,"entries":[],"events":[],"conflicts":[]}"#
+        );
     }
 }

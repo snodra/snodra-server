@@ -1377,6 +1377,7 @@ async fn the_catalogue_page_lists_contracts_and_events_and_opens_their_schemas()
                 br#"{"properties":{"note":{"description":"<b>not markup</b>"}},"type":"object"}"#
                     .to_vec(),
             response_schema: br#"{"type":"object"}"#.to_vec(),
+            schema_override: true,
             ..MessageContract::default()
         }],
         event_contracts: vec![EventContract {
@@ -1401,6 +1402,7 @@ async fn the_catalogue_page_lists_contracts_and_events_and_opens_their_schemas()
         ">v2</td>",
         ">v3</td>",
         "orders-service",
+        ">override</span>",
     ] {
         assert!(dom.contains(marker), "{marker:?} missing in {dom}");
     }
@@ -1431,8 +1433,110 @@ async fn the_catalogue_page_lists_contracts_and_events_and_opens_their_schemas()
     )
     .await;
     assert!(dom.contains("Nothing matches the filter."), "{dom}");
+
+    // Nothing was refused yet: no conflicts section.
+    let (dom, _) = rendered(&browser, http, "catalog", &profiles.join("calm")).await;
+    assert!(
+        dom.contains("aria-label=\"Recent conflicts\" hidden"),
+        "the section is hidden while nothing was refused: {dom}"
+    );
+
+    // A second instance declares the same contract with another schema: refused, and listed.
+    let mut other = FakeClient::connect(grpc).await;
+    let reg = Register {
+        instance_id: other.instance_id.clone(),
+        service_name: "orders-service".into(),
+        command_types: vec!["orders.PlaceOrder".into()],
+        contracts: vec![MessageContract {
+            r#type: "orders.PlaceOrder".into(),
+            kind: ContractKind::Command as i32,
+            payload_version: 2,
+            response_version: 1,
+            payload_schema: br#"{"type":"string"}"#.to_vec(),
+            response_schema: br#"{"type":"object"}"#.to_vec(),
+            schema_override: true,
+            ..MessageContract::default()
+        }],
+        initial_permits: common::PERMITS,
+        ..Register::default()
+    };
+    other.send_raw_register(reg).await;
+    let status = other.expect_closed().await;
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+
+    let (dom, _) = rendered(&browser, http, "catalog", &profiles.join("conflicts")).await;
+    for marker in [
+        "<h2>Recent conflicts</h2>",
+        "orders.PlaceOrder (payload 2, response 1)",
+        "orders-service",
+    ] {
+        assert!(dom.contains(marker), "{marker:?} missing in {dom}");
+    }
+    assert!(
+        !dom.contains("aria-label=\"Recent conflicts\" hidden"),
+        "the section is shown: {dom}"
+    );
+    // The live contract is still listed, with its schema untouched and no schema in the conflict.
+    assert!(dom.contains(">orders.PlaceOrder</button>"), "{dom}");
     let _ = std::fs::remove_dir_all(&profiles);
     drop(c);
+}
+
+/// A type with a live contract links to its catalogue entry; one without a contract stays text.
+#[tokio::test]
+async fn the_types_page_links_a_type_to_its_catalogue_entry() {
+    use snodra_server::proto::{ContractKind, MessageContract, Register};
+    let Some(browser) = browser() else {
+        eprintln!("no Chrome or Chromium found: headless check skipped");
+        return;
+    };
+    let (grpc, http) = common::start_hub_with_http(config()).await;
+    let http: SocketAddr = http.unwrap();
+    let profiles = std::env::temp_dir().join(format!(
+        "snodra-server-ui-types-link-{}",
+        std::process::id()
+    ));
+
+    let mut c = FakeClient::connect(grpc).await;
+    c.send_raw_register(Register {
+        instance_id: c.instance_id.clone(),
+        service_name: "orders-service".into(),
+        command_types: vec!["orders.PlaceOrder".into()],
+        contracts: vec![MessageContract {
+            r#type: "orders.PlaceOrder".into(),
+            kind: ContractKind::Command as i32,
+            payload_schema: br#"{"type":"object"}"#.to_vec(),
+            response_schema: br#"{"type":"object"}"#.to_vec(),
+            ..MessageContract::default()
+        }],
+        initial_permits: common::PERMITS,
+        ..Register::default()
+    })
+    .await;
+    c.expect_ack().await;
+
+    let (dom, _) = rendered(&browser, http, "types", &profiles.join("on")).await;
+    assert!(
+        dom.contains("href=\"#/catalog?q=orders.PlaceOrder\""),
+        "{dom}"
+    );
+
+    // With the catalogue off there is no entry to link to.
+    let (grpc, http) = common::start_hub_with_http(Config {
+        catalog: false,
+        ..config()
+    })
+    .await;
+    let http: SocketAddr = http.unwrap();
+    let off = FakeClient::register(grpc, "orders-service", &["orders.PlaceOrder"], &[]).await;
+    let (dom, _) = rendered(&browser, http, "types", &profiles.join("off")).await;
+    assert!(
+        dom.contains("<td class=\"mono\">orders.PlaceOrder</td>"),
+        "{dom}"
+    );
+    assert!(!dom.contains("href=\"#/catalog?q="), "{dom}");
+    let _ = std::fs::remove_dir_all(&profiles);
+    drop((c, off));
 }
 
 /// With the catalogue off the page says so instead of drawing empty tables.

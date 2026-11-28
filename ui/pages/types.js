@@ -17,6 +17,15 @@ function owners(t) {
     badge('plain', 'shared', 'Shared query type: every owner answers it; a point query goes to one of their instances, a scatter-gather to all'));
 }
 
+/** The type name; a type with a live contract links to its entry in the catalogue. */
+function typeName(t) {
+  if (!t.contracts) return t.type;
+  return h('a', {
+    href: `#/catalog?q=${encodeURIComponent(t.type)}`,
+    title: t.contracts === 1 ? 'Its contract in the catalogue' : `Its ${t.contracts} contracts in the catalogue`,
+  }, t.type);
+}
+
 function problem(t) {
   return !t.registered || t.orphaned || fmt.errorLevel(t.traffic.errors, t.traffic.count) === 'warn'
     || fmt.errorLevel(t.traffic.errors, t.traffic.count) === 'crit';
@@ -80,7 +89,7 @@ export default {
         { label: 'Requests', class: 'num' }, { label: 'Errors', class: 'num' },
         { label: 'p50', class: 'num' }, { label: 'p99', class: 'num' },
       ], shown.slice(0, MAX_ROWS).map((t) => [
-        { class: 'mono', content: t.type },
+        { class: 'mono', content: typeName(t) },
         h('span', { class: 'kind', title: t.kind === 'QUERY' ? 'query' : 'command' }, t.kind === 'QUERY' ? 'Q' : 'C'),
         owners(t),
         num(t.registered ? fmt.int(t.liveInstances) : h('span', { class: 'dim' }, '—'), t.instances.join(', ')),

@@ -233,6 +233,7 @@ pub struct Metrics {
     permits_available: Gauge<u64>,
     queue_wait: Histogram<f64>,
     rejected: Counter<u64>,
+    register_refused: Counter<u64>,
     scatter_targets: Histogram<u64>,
     streams_open: Arc<OpenCounts>,
     stream_parts: Counter<u64>,
@@ -350,6 +351,10 @@ impl Metrics {
             rejected: meter
                 .u64_counter("snodra_server_rejected_total")
                 .with_description("Requests rejected for capacity (queue_full, queue_bytes, queue_bytes_total, buffer_full)")
+                .build(),
+            register_refused: meter
+                .u64_counter("snodra_server_register_refused_total")
+                .with_description("Register messages refused for a reason other than access control (that is snodra_server_auth_violations_total), per reason: missing_contract, unknown_contract, duplicate_contract, disagreeing_contract, invalid_schema, invalid_contract, schema_conflict, invalid_types, type_conflict, invalid_register")
                 .build(),
             scatter_targets: meter
                 .u64_histogram("snodra_server_scatter_targets")
@@ -611,6 +616,12 @@ impl Metrics {
                 KeyValue::new("reason", reason),
             ],
         );
+    }
+
+    /// One `Register` refused; `reason` is one of a fixed set of labels, never text a client chose.
+    pub fn register_refused(&self, reason: &'static str) {
+        self.register_refused
+            .add(1, &[KeyValue::new("reason", reason)]);
     }
 
     /// Records nothing: the provider has no reader. For tests that do not look at metrics.

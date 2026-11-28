@@ -22,13 +22,14 @@
 //! - a scatter-gather query goes to every live instance serving the contract
 //!   ([`Registry::scatter_targets_for`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh64::xxh64;
 
+use crate::auth::clip;
 use crate::catalog::{Contract, ContractKey, EventEntry, EventKey, schema_hash};
 use crate::context::ContextId;
 use crate::proto::ContractKind;
@@ -273,6 +274,23 @@ impl fmt::Display for ConflictingContract {
     }
 }
 
+/// Schema conflicts the registry remembers for the dashboard.
+pub const MAX_CONFLICTS: usize = 20;
+
+/// A `Register` refused because a live contract (or event) with the same key has a different
+/// schema. It names who was refused and who serves the live one, and never a schema or a hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaConflict {
+    /// When it was refused.
+    pub at: Instant,
+    pub contract: ConflictingContract,
+    /// The service and instance that were refused (cut to a bounded length).
+    pub service: String,
+    pub instance: String,
+    /// The services serving the live contract, sorted.
+    pub live_services: Vec<String>,
+}
+
 /// Why a contract was refused ([`RegisterError::ContractConflict`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractConflictReason {
@@ -283,6 +301,29 @@ pub enum ContractConflictReason {
     Disagrees,
     /// A live contract for the same key already has different content.
     DifferentSchema,
+}
+
+impl RegisterError {
+    /// The label this refusal counts under in `snodra_server_register_refused_total`: one of a
+    /// fixed set, never text a client chose.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::MissingContract { .. } => "missing_contract",
+            Self::UnknownContract { .. } => "unknown_contract",
+            Self::ContractConflict { reason, contract } => match (reason, contract) {
+                (ContractConflictReason::Duplicate, _) => "duplicate_contract",
+                (ContractConflictReason::Disagrees, _) => "disagreeing_contract",
+                (ContractConflictReason::DifferentSchema, _) => "schema_conflict",
+            },
+            Self::DuplicateTypeAcrossKinds { .. }
+            | Self::SharedAndExclusive { .. }
+            | Self::SubscriptionNotAQuery { .. } => "invalid_types",
+            Self::TypeOwnedByOtherService { .. }
+            | Self::KindConflict { .. }
+            | Self::SharingConflict { .. }
+            | Self::SubscriptionConflict { .. } => "type_conflict",
+        }
+    }
 }
 
 impl Kind {
@@ -609,9 +650,18 @@ struct Inner {
     contracts: BTreeMap<ContractKey, ContractEntry>,
     /// Sorted by [`EventKey`], so [`Registry::events`] lists event contracts in order.
     events: BTreeMap<EventKey, EventRecord>,
+    /// The last [`MAX_CONFLICTS`] schema conflicts, oldest first.
+    conflicts: VecDeque<SchemaConflict>,
 }
 
 impl Inner {
+    fn record_conflict(&mut self, conflict: SchemaConflict) {
+        if self.conflicts.len() == MAX_CONFLICTS {
+            self.conflicts.pop_front();
+        }
+        self.conflicts.push_back(conflict);
+    }
+
     /// Removes an instance, releasing its type holds. Returns the service it belonged to.
     fn remove_instance(&mut self, instance_id: &str, now: Instant) -> Option<String> {
         let entry = self.instances.remove(instance_id)?;
@@ -907,16 +957,29 @@ impl Registry {
             }
         }
         // A live contract with the same key but different content is refused.
-        for c in &contracts {
-            if let Some(live) = inner.contracts.get(&c.key)
-                && (live.payload_schema != c.payload_schema
-                    || live.response_schema != c.response_schema)
-            {
-                return Err(RegisterError::ContractConflict {
-                    contract: ConflictingContract::Message(c.key.clone()),
-                    reason: ContractConflictReason::DifferentSchema,
-                });
-            }
+        let clash = contracts.iter().find_map(|c| {
+            let live = inner.contracts.get(&c.key)?;
+            (live.payload_schema != c.payload_schema || live.response_schema != c.response_schema)
+                .then(|| {
+                    (
+                        &c.key,
+                        live.instances.values().cloned().collect::<BTreeSet<_>>(),
+                    )
+                })
+        });
+        if let Some((key, live_services)) = clash {
+            let contract = ConflictingContract::Message(key.clone());
+            inner.record_conflict(SchemaConflict {
+                at: Instant::now(),
+                contract: contract.clone(),
+                service: clip(service),
+                instance: clip(instance_id),
+                live_services: live_services.into_iter().collect(),
+            });
+            return Err(RegisterError::ContractConflict {
+                contract,
+                reason: ContractConflictReason::DifferentSchema,
+            });
         }
         // Event contracts: consumed events are catalogued but never routed. A version of 0 reads
         // as 1, one contract per event type, and a live event with the same key but different
@@ -937,8 +1000,17 @@ impl Registry {
             if let Some(live) = inner.events.get(&key)
                 && live.payload_schema != e.payload_schema
             {
+                let live_services: BTreeSet<String> = live.instances.values().cloned().collect();
+                let contract = ConflictingContract::Event(key);
+                inner.record_conflict(SchemaConflict {
+                    at: Instant::now(),
+                    contract: contract.clone(),
+                    service: clip(service),
+                    instance: clip(instance_id),
+                    live_services: live_services.into_iter().collect(),
+                });
                 return Err(RegisterError::ContractConflict {
-                    contract: ConflictingContract::Event(key),
+                    contract,
                     reason: ContractConflictReason::DifferentSchema,
                 });
             }
@@ -1367,6 +1439,23 @@ impl Registry {
             .iter()
             .map(|(key, c)| snapshot_of(key, c))
             .collect()
+    }
+
+    /// The number of live contracts per type, without copying any schema: which types the
+    /// catalogue can show.
+    pub fn contract_counts(&self) -> HashMap<String, u32> {
+        let inner = self.inner.lock().unwrap();
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        for key in inner.contracts.keys() {
+            *counts.entry(key.type_name.clone()).or_default() += 1;
+        }
+        counts
+    }
+
+    /// The recent schema conflicts, newest first (at most [`MAX_CONFLICTS`]).
+    pub fn conflicts(&self) -> Vec<SchemaConflict> {
+        let inner = self.inner.lock().unwrap();
+        inner.conflicts.iter().rev().cloned().collect()
     }
 
     /// Every live contract of `type_name`, sorted by versions, hashes empty: a range over the
@@ -2909,6 +2998,92 @@ mod tests {
             .to_string(),
             "type orders.Place is declared without a contract; this hub's catalogue requires one contract per handled type (upgrade the library or set SNODRA_SERVER_CATALOG=off)"
         );
+    }
+
+    #[test]
+    fn a_schema_conflict_is_remembered_without_its_schema_and_the_list_is_bounded() {
+        let r = reg();
+        let find = |schema: &str| RegisteredContract {
+            kind: Kind::Query,
+            shared: true,
+            ..contract("search.Find", 1, 1, schema, "{}")
+        };
+        let register_find = |id: &str, service: &str, schema: &str| {
+            r.register_contracts(
+                &D,
+                id,
+                service,
+                &RegisteredTypes {
+                    shared_query_types: s(&["search.Find"]),
+                    contracts: vec![find(schema)],
+                    ..RegisteredTypes::default()
+                },
+                Placement::default(),
+                true,
+            )
+        };
+        register_find("a1", "orders", r#"{"v":1}"#).unwrap();
+        assert!(r.conflicts().is_empty());
+
+        // A refused Register that is not a conflict is not remembered.
+        let _ = reg_contracts(&r, "x", "orders", &["orders.Place"], vec![], true);
+        assert!(r.conflicts().is_empty());
+
+        for n in 0..25 {
+            let err = register_find(
+                &format!("b{n}"),
+                "billing",
+                &format!(r#"{{"v":{}}}"#, n + 2),
+            )
+            .unwrap_err();
+            assert_eq!(err.reason(), "schema_conflict");
+        }
+        let conflicts = r.conflicts();
+        assert_eq!(conflicts.len(), MAX_CONFLICTS, "the oldest are dropped");
+        assert_eq!(conflicts[0].instance, "b24", "newest first");
+        assert_eq!(conflicts[MAX_CONFLICTS - 1].instance, "b5");
+        let c = &conflicts[0];
+        assert_eq!(c.service, "billing");
+        assert_eq!(c.live_services, ["orders"]);
+        assert_eq!(
+            c.contract,
+            ConflictingContract::Message(ContractKey {
+                type_name: "search.Find".into(),
+                payload_version: 1,
+                response_version: 1,
+            })
+        );
+        // The live contract is untouched.
+        assert_eq!(&*r.catalog()[0].payload_schema, r#"{"v":1}"#);
+
+        // An event conflict is remembered as an event.
+        let ev = |schema: &str| RegisteredEvent {
+            key: EventKey {
+                type_name: "orders.Placed".into(),
+                payload_version: 1,
+            },
+            payload_schema: schema.into(),
+            schema_override: false,
+        };
+        let register_event = |id: &str, service: &str, schema: &str| {
+            r.register_contracts(
+                &D,
+                id,
+                service,
+                &RegisteredTypes {
+                    events: vec![ev(schema)],
+                    ..RegisteredTypes::default()
+                },
+                Placement::default(),
+                true,
+            )
+        };
+        register_event("e1", "audit", "{}").unwrap();
+        register_event("e2", "billing", r#"{"a":1}"#).unwrap_err();
+        let newest = &r.conflicts()[0];
+        assert!(newest.contract.is_event());
+        assert_eq!(newest.live_services, ["audit"]);
+        assert_eq!(newest.instance, "e2");
     }
 
     #[test]

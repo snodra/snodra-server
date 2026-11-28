@@ -3,7 +3,7 @@
 //! secrets. `/api/v1/topology` is the [`Topology`] snapshot itself; the other views are built
 //! here so they can be tested without a server.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -157,6 +157,9 @@ pub struct TypeView {
     /// Live instances that registered the type.
     pub instances: Vec<String>,
     pub live_instances: u32,
+    /// Live catalogue contracts of the type: the page links to its catalogue entry when above 0
+    /// (always 0 with the catalogue off).
+    pub contracts: u32,
     pub orphaned: bool,
     pub orphaned_for_ms: i64,
     /// Services that sent the type in the window.
@@ -164,7 +167,7 @@ pub struct TypeView {
     pub traffic: Traffic,
 }
 
-pub fn types(t: &Topology, edges: &EdgeSnapshot) -> TypesView {
+pub fn types(t: &Topology, edges: &EdgeSnapshot, contracts: &HashMap<String, u32>) -> TypesView {
     let mut traffic = by_type(edges);
     let mut instances: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for s in &t.services {
@@ -190,6 +193,7 @@ pub fn types(t: &Topology, edges: &EdgeSnapshot) -> TypesView {
                 registered: true,
                 instances: instances.remove(o.type_name.as_str()).unwrap_or_default(),
                 live_instances: o.live_instances,
+                contracts: contracts.get(&o.type_name).copied().unwrap_or(0),
                 orphaned: o.orphaned,
                 orphaned_for_ms: o.orphaned_for_ms,
                 senders: tt.senders.iter().cloned().collect(),
@@ -205,6 +209,7 @@ pub fn types(t: &Topology, edges: &EdgeSnapshot) -> TypesView {
         registered: false,
         instances: vec![],
         live_instances: 0,
+        contracts: 0,
         orphaned: false,
         orphaned_for_ms: 0,
         senders: tt.senders.iter().cloned().collect(),
@@ -1139,7 +1144,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn types_list_owners_instances_senders_and_traffic() {
-        let v = types(&topology(), &edges());
+        let v = types(&topology(), &edges(), &HashMap::new());
         let names: Vec<_> = v.types.iter().map(|t| t.type_name.as_str()).collect();
         assert_eq!(
             names,
@@ -1184,7 +1189,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_shared_type_lists_every_owner_and_the_graph_draws_an_edge_to_each() {
         let t = with_shared_type();
-        let v = types(&t, &edges());
+        let v = types(&t, &edges(), &HashMap::new());
         let find = v
             .types
             .iter()
@@ -1240,7 +1245,7 @@ mod tests {
     #[test]
     fn a_type_from_a_hub_without_owner_lists_reads_its_single_owner() {
         let t = topology();
-        let v = types(&t, &edges());
+        let v = types(&t, &edges(), &HashMap::new());
         assert_eq!(v.types[0].owners, ["billing"]);
         assert!(!v.types[0].shared);
     }

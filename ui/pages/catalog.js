@@ -1,7 +1,7 @@
 // The live schema catalogue: every command, query and event contract the connected services
 // declared, with their JSON Schemas and hashes. Read-only; a row opens to the formatted schemas.
 
-import { MAX_ROWS, badge, capNote, fill, h, keepScroll, num, row, selectionIn } from '../dom.js';
+import { MAX_ROWS, badge, capNote, fill, h, keepScroll, num, row, selectionIn, table } from '../dom.js';
 import * as fmt from '../format.js';
 
 const SHORT_HASH = 12;
@@ -31,6 +31,11 @@ function schemaBlock(label, schema, hash) {
       : h('pre', { class: 'payload' }, JSON.stringify(schema, null, 2)));
 }
 
+/** `type (payload N, response M)`, or `event type (payload N)`, as the hub's messages name it. */
+const conflictName = (c) => (c.kind === 'event'
+  ? `event ${c.type} (payload ${c.payloadVersion})`
+  : `${c.type} (payload ${c.payloadVersion}, response ${c.responseVersion})`);
+
 /** A schema checked in by the service instead of generated from its message type. */
 const overrideBadge = () => badge('plain', 'override',
   'The service declared a checked-in schema instead of one generated from the message type');
@@ -54,6 +59,7 @@ export default {
     const contracts = h('div');
     const events = h('div');
     const off = h('div');
+    const conflicts = h('div');
     const controls = h('div', { class: 'controls' }, search);
     const contractsCard = h('section', { class: 'card', 'aria-label': 'Contracts' },
       h('div', { class: 'card-head' }, h('h2', null, 'Contracts'),
@@ -63,9 +69,13 @@ export default {
       h('div', { class: 'card-head' }, h('h2', null, 'Events'),
         h('span', { class: 'meta' }, 'Event types the connected services consume')),
       events);
+    const conflictsCard = h('section', { class: 'card', 'aria-label': 'Recent conflicts', hidden: true },
+      h('div', { class: 'card-head' }, h('h2', null, 'Recent conflicts'),
+        h('span', { class: 'meta' }, 'Registrations refused because a live contract has a different schema; a changed schema needs a new version')),
+      conflicts);
     root.append(
       h('div', { class: 'card-head' }, h('h1', null, 'Catalogue'), meta),
-      off, controls, contractsCard, eventsCard);
+      off, conflictsCard, controls, contractsCard, eventsCard);
 
     const toggle = (key) => {
       if (open.has(key)) open.delete(key);
@@ -109,8 +119,26 @@ export default {
       ];
     };
 
+    /** The refused registrations, newest first; the card stays hidden while there are none. */
+    const renderConflicts = (list) => {
+      conflictsCard.hidden = !list.length;
+      if (!list.length) {
+        fill(conflicts);
+        return;
+      }
+      fill(conflicts, table('Recent conflicts', [
+        'When', 'Contract', 'Refused', 'Live in',
+      ], list.slice(0, MAX_ROWS).map((c) => [
+        { class: 'mono', content: h('time', { datetime: new Date(c.atMs).toISOString() }, fmt.time(c.atMs)) },
+        { class: 'mono', content: conflictName(c) },
+        h('span', null, c.service, ' ', h('span', { class: 'dim mono' }, c.instance)),
+        services(c.liveServices),
+      ])));
+    };
+
     const render = () => {
       const enabled = last.enabled !== false;
+      renderConflicts(enabled ? last.conflicts || [] : []);
       fill(off, enabled ? null : h('p', { class: 'empty' },
         'The catalogue is off on this hub (SNODRA_SERVER_CATALOG=off).'));
       controls.hidden = !enabled;

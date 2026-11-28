@@ -1898,6 +1898,11 @@ impl Router {
         (by_instance, requests)
     }
 
+    /// The hub's instruments, for the handshake to count what it refuses.
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
+    }
+
     /// Requests in flight as their senders see them: a scatter-gather counts once, not per
     /// target.
     pub fn in_flight(&self) -> usize {

@@ -165,6 +165,20 @@ fn handled_types(catalog: bool, reg: &Register) -> Vec<String> {
         .collect()
 }
 
+/// A `Register` the hub refuses before or while recording it: the status to close the stream with
+/// and the label it counts under in `snodra_server_register_refused_total`.
+#[derive(Debug)]
+struct Refusal {
+    reason: &'static str,
+    status: Status,
+}
+
+impl Refusal {
+    fn new(reason: &'static str, status: Status) -> Self {
+        Self { reason, status }
+    }
+}
+
 /// The key of a declared contract, a version of 0 read as 1.
 fn contract_key(c: &MessageContract) -> ContractKey {
     ContractKey {
@@ -183,12 +197,18 @@ fn event_key(e: &EventContract) -> EventKey {
 
 /// Why a schema document was refused, without the document: the reason and the versions (a
 /// protobuf version of 0 reads as 1), ready for a `Status::invalid_argument` message.
-fn contract_schema_error(c: &MessageContract, err: &CatalogError) -> Status {
-    Status::invalid_argument(format!("{}: {err}", contract_key(c)))
+fn contract_schema_error(c: &MessageContract, err: &CatalogError) -> Refusal {
+    Refusal::new(
+        "invalid_schema",
+        Status::invalid_argument(format!("{}: {err}", contract_key(c))),
+    )
 }
 
-fn event_schema_error(e: &EventContract, err: &CatalogError) -> Status {
-    Status::invalid_argument(format!("{}: {err}", event_key(e)))
+fn event_schema_error(e: &EventContract, err: &CatalogError) -> Refusal {
+    Refusal::new(
+        "invalid_schema",
+        Status::invalid_argument(format!("{}: {err}", event_key(e))),
+    )
 }
 
 /// Parses and validates the contracts and events a `Register` declares: each schema is
@@ -197,17 +217,20 @@ fn event_schema_error(e: &EventContract, err: &CatalogError) -> Status {
 /// registry input, or the status to refuse the `Register` with. Nothing is stored here: the
 /// registry's own checks (kind agreement with the lists, one contract per type, live conflicts)
 /// run atomically in [`Registry::register_contracts`].
-fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
+fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Refusal> {
     let mut contracts = Vec::with_capacity(reg.contracts.len());
     for c in &reg.contracts {
         let kind = match c.kind() {
             ContractKind::Command => Kind::Command,
             ContractKind::Query => Kind::Query,
             ContractKind::Unspecified => {
-                return Err(Status::invalid_argument(format!(
-                    "{} has no kind: a contract is a command or a query",
-                    contract_key(c)
-                )));
+                return Err(Refusal::new(
+                    "invalid_contract",
+                    Status::invalid_argument(format!(
+                        "{} has no kind: a contract is a command or a query",
+                        contract_key(c)
+                    )),
+                ));
             }
         };
         let payload_schema =
@@ -231,8 +254,11 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
     let mut events = Vec::with_capacity(reg.event_contracts.len());
     for e in &reg.event_contracts {
         if e.r#type.is_empty() {
-            return Err(Status::invalid_argument(
-                "event contract has no type: a consumer must name the event type it registers",
+            return Err(Refusal::new(
+                "invalid_contract",
+                Status::invalid_argument(
+                    "event contract has no type: a consumer must name the event type it registers",
+                ),
             ));
         }
         let payload_schema =
@@ -259,7 +285,7 @@ fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
 /// [`validated_registration`] for a hub whose catalogue is `catalog`. With the catalogue off the
 /// contracts and event contracts of the `Register` are ignored whole (neither validated nor
 /// kept), so only the type lists remain and each type is served as the implicit `(1, 1)`.
-fn registration(catalog: bool, reg: &Register) -> Result<RegisteredTypes, Status> {
+fn registration(catalog: bool, reg: &Register) -> Result<RegisteredTypes, Refusal> {
     if catalog {
         return validated_registration(reg);
     }
@@ -428,6 +454,7 @@ impl StreamCtx {
                 Ok(())
             }
             Err(e) => {
+                self.router.metrics().register_refused(e.reason());
                 warn!(error = %e, service = %reg.service_name, instance = %reg.instance_id, "register rejected");
                 Err(match e {
                     RegisterError::ContractConflict {
@@ -556,6 +583,7 @@ async fn run_stream(
     };
     if first.instance_id.is_empty() || first.service_name.is_empty() {
         warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), "register with empty identity");
+        ctx.router.metrics().register_refused("invalid_register");
         let _ = tx
             .send(Err(Status::invalid_argument(
                 "Register.instance_id and Register.service_name must not be empty",
@@ -570,6 +598,7 @@ async fn run_stream(
         .starts_with(crate::router::HUB_INSTANCE_PREFIX)
     {
         warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), "register with the hub's reserved instance prefix");
+        ctx.router.metrics().register_refused("invalid_register");
         let _ = tx
             .send(Err(Status::invalid_argument(format!(
                 "Register.instance_id must not start with {}: the hub's own requests use it",
@@ -581,6 +610,7 @@ async fn run_stream(
     // ...and the hub sends them as service `snodra-server`: no client may claim that name.
     if first.service_name == crate::router::HUB_SERVICE {
         warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), "register with the hub's own service name");
+        ctx.router.metrics().register_refused("invalid_register");
         let _ = tx
             .send(Err(Status::invalid_argument(format!(
                 "Register.service_name must not be {}: the hub's own requests use it",
@@ -591,6 +621,7 @@ async fn run_stream(
     }
     if first.initial_permits == 0 {
         warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), "register without permits");
+        ctx.router.metrics().register_refused("invalid_register");
         let _ = tx
             .send(Err(Status::invalid_argument(
                 "Register.initial_permits must be at least 1",
@@ -602,9 +633,10 @@ async fn run_stream(
     // malformed or oversized schema refuses the handshake outright.
     let types = match registration(ctx.config.catalog, &first) {
         Ok(types) => types,
-        Err(status) => {
-            warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), "register rejected");
-            let _ = tx.send(Err(status)).await;
+        Err(refusal) => {
+            warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), reason = refusal.reason, "register rejected");
+            ctx.router.metrics().register_refused(refusal.reason);
+            let _ = tx.send(Err(refusal.status)).await;
             return;
         }
     };
@@ -787,9 +819,10 @@ async fn run_stream(
                 // re-register closes the stream like a bad first `Register`.
                 let types = match registration(ctx.config.catalog, &reg) {
                     Ok(types) => types,
-                    Err(status) => {
+                    Err(refusal) => {
+                        ctx.router.metrics().register_refused(refusal.reason);
                         if let Some(tx) = out.upgrade() {
-                            let _ = tx.try_send(Err(status));
+                            let _ = tx.try_send(Err(refusal.status));
                         }
                         break;
                     }
@@ -1424,6 +1457,67 @@ mod tests {
     }
 
     #[test]
+    fn every_refused_register_is_counted_by_a_bounded_reason() {
+        const NAME: &str = "snodra_server_register_refused_total";
+        let (auth, registry, sessions, router, m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let refuse = |reg: Register| {
+            let token = open_session(&ctx, &sessions, &reg.instance_id, &reg.service_name);
+            match registration(true, &reg) {
+                Err(refusal) => router.metrics().register_refused(refusal.reason),
+                Ok(types) => {
+                    let _ = ctx
+                        .register(token, &reg, &types, &Placement::default())
+                        .unwrap();
+                }
+            }
+        };
+        let reason = |r: &str| m.counter(NAME, "reason", r);
+        let place = || message_contract("orders.Place", br#"{"v":1}"#, br#"{"r":1}"#);
+        let listed = |instance: &str, service: &str, contracts: Vec<MessageContract>| Register {
+            command_types: vec!["orders.Place".into()],
+            ..register_with(instance, service, contracts, vec![])
+        };
+
+        // Missing: a listed type with no contract.
+        refuse(listed("i1", "orders", vec![]));
+        assert_eq!(reason("missing_contract"), Some(1));
+        // Unknown: a contract for a type that is not listed.
+        refuse(Register {
+            command_types: vec![],
+            ..register_with("i1", "orders", vec![place()], vec![])
+        });
+        assert_eq!(reason("unknown_contract"), Some(1));
+        // Duplicate, and disagreeing.
+        refuse(listed("i1", "orders", vec![place(), place()]));
+        assert_eq!(reason("duplicate_contract"), Some(1));
+        let mut query = place();
+        query.kind = ContractKind::Query as i32;
+        refuse(listed("i1", "orders", vec![query]));
+        assert_eq!(reason("disagreeing_contract"), Some(1));
+        // Invalid schema, and a contract without a kind.
+        let mut bad = place();
+        bad.payload_schema = b"not json".to_vec();
+        refuse(listed("i1", "orders", vec![bad]));
+        assert_eq!(reason("invalid_schema"), Some(1));
+        let mut kindless = place();
+        kindless.kind = ContractKind::Unspecified as i32;
+        refuse(listed("i1", "orders", vec![kindless]));
+        assert_eq!(reason("invalid_contract"), Some(1));
+        // A good Register counts nothing; a conflict with its live contract does.
+        refuse(listed("o1", "orders", vec![place()]));
+        assert_eq!(m.counter_total(NAME), Some(6));
+        let mut changed = place();
+        changed.payload_schema = br#"{"v":2}"#.to_vec();
+        refuse(listed("o2", "orders", vec![changed]));
+        assert_eq!(reason("schema_conflict"), Some(1));
+        // Another service's exclusive type.
+        refuse(listed("b1", "billing", vec![place()]));
+        assert_eq!(reason("type_conflict"), Some(1));
+        assert_eq!(m.counter_total(NAME), Some(8));
+    }
+
+    #[test]
     fn a_type_listed_without_a_contract_is_refused() {
         let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
         let ctx = stream_ctx(&auth, &registry, &sessions, &router);
@@ -1483,7 +1577,7 @@ mod tests {
                 vec![message_contract("orders.PlaceOrder", payload, response)],
                 vec![],
             );
-            let status = validated_registration(&reg).unwrap_err();
+            let status = validated_registration(&reg).unwrap_err().status;
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
             assert!(
                 status.message().contains("orders.PlaceOrder"),
@@ -1527,7 +1621,7 @@ mod tests {
             )],
             vec![],
         );
-        let status = validated_registration(&bad).unwrap_err();
+        let status = validated_registration(&bad).unwrap_err().status;
         assert!(
             status.message().contains("larger than 64 KiB"),
             "{}",
@@ -1600,7 +1694,7 @@ mod tests {
         let mut c = command_contract("orders.PlaceOrder");
         c.kind = ContractKind::Unspecified as i32;
         let reg = register_with("i1", "orders", vec![c], vec![]);
-        let status = validated_registration(&reg).unwrap_err();
+        let status = validated_registration(&reg).unwrap_err().status;
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("no kind"), "{}", status.message());
     }
@@ -1764,7 +1858,7 @@ mod tests {
                 schema_override: false,
             }],
         );
-        let status = validated_registration(&reg).unwrap_err();
+        let status = validated_registration(&reg).unwrap_err().status;
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("no type"), "{}", status.message());
     }

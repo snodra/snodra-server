@@ -29,7 +29,7 @@ use tokio_stream::wrappers::WatchStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{self, Authorizer, ControlRight, Secret};
-use crate::catalog_api::CatalogView;
+use crate::catalog_api::{CatalogView, ConflictView};
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::control::{
@@ -353,7 +353,13 @@ async fn api_topology(State(s): State<HttpState>) -> Response {
 
 async fn api_types(State(s): State<HttpState>) -> Response {
     let (t, e) = (s.topology(), s.edges());
-    fresh_json(api::types(&t, &e))
+    // With the catalogue off no type has a catalogue entry to link to.
+    let contracts = if s.config.catalog {
+        s.registry.contract_counts()
+    } else {
+        HashMap::new()
+    };
+    fresh_json(api::types(&t, &e, &contracts))
 }
 
 async fn api_graph(State(s): State<HttpState>) -> Response {
@@ -366,7 +372,15 @@ async fn api_catalog(State(s): State<HttpState>) -> Response {
     if !s.config.catalog {
         return fresh_json(CatalogView::disabled());
     }
-    fresh_json(CatalogView::of(&s.registry.catalog(), &s.registry.events()))
+    let conflicts = s
+        .registry
+        .conflicts()
+        .iter()
+        .map(|c| ConflictView::of(c, &s.anchor))
+        .collect();
+    fresh_json(
+        CatalogView::of(&s.registry.catalog(), &s.registry.events()).with_conflicts(conflicts),
+    )
 }
 
 /// The live contracts and event entries of one type; 404 when it has none.
@@ -1687,7 +1701,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": true, "entries": [], "events": []})
+            serde_json::json!({"enabled": true, "entries": [], "events": [], "conflicts": []})
         );
 
         register_catalogue(&s);
@@ -1711,7 +1725,10 @@ mod tests {
         assert_eq!(events[0]["version"], 3);
         assert_eq!(events[0]["schema"], serde_json::json!({"type": "object"}));
         assert_eq!(events[0]["services"], serde_json::json!(["audit"]));
-        assert_eq!(entries[0]["schemaOverride"], true, "declared as an override");
+        assert_eq!(
+            entries[0]["schemaOverride"], true,
+            "declared as an override"
+        );
         assert_eq!(entries[1]["schemaOverride"], false);
         assert_eq!(events[0]["schemaOverride"], true);
     }
@@ -1777,6 +1794,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_schema_is_listed_as_a_conflict_without_the_schema() {
+        use crate::catalog::ContractKey;
+        use crate::registry::{Kind, Placement, RegisteredContract, RegisteredTypes};
+        let s = state();
+        let app = app(s.clone());
+        register_catalogue(&s);
+        let (_, json) = get_json(&app, "/api/v1/catalog").await;
+        assert_eq!(json["conflicts"], serde_json::json!([]));
+
+        let types = RegisteredTypes {
+            command_types: vec!["orders.PlaceOrder".into()],
+            contracts: vec![RegisteredContract {
+                key: ContractKey {
+                    type_name: "orders.PlaceOrder".into(),
+                    payload_version: 1,
+                    response_version: 1,
+                },
+                kind: Kind::Command,
+                shared: false,
+                subscription: false,
+                payload_schema: r#"{"type":"string"}"#.into(),
+                response_schema: r#"{"type":"object"}"#.into(),
+                schema_override: false,
+            }],
+            ..RegisteredTypes::default()
+        };
+        s.registry
+            .register_contracts(
+                &ContextId::default(),
+                "o-2",
+                "orders",
+                &types,
+                Placement::default(),
+                true,
+            )
+            .unwrap_err();
+
+        let (status, json) = get_json(&app, "/api/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK);
+        let conflicts = json["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        let c = &conflicts[0];
+        assert_eq!(c["kind"], "contract");
+        assert_eq!(c["type"], "orders.PlaceOrder");
+        assert_eq!(c["payloadVersion"], 1);
+        assert_eq!(c["responseVersion"], 1);
+        assert_eq!(c["service"], "orders");
+        assert_eq!(c["instance"], "o-2");
+        assert_eq!(c["liveServices"], serde_json::json!(["orders"]));
+        assert!(c["atMs"].as_i64().is_some_and(|ms| ms > 1_000_000_000_000));
+        let text = json["conflicts"].to_string();
+        assert!(
+            !text.contains("string") && !text.contains("Hash"),
+            "no schema or hash: {text}"
+        );
+        // The live contract is untouched.
+        assert_eq!(json["entries"][1]["payloadSchema"]["type"], "object");
+    }
+
+    #[tokio::test]
+    async fn the_types_api_counts_the_live_contracts_of_a_type() {
+        let mut s = state();
+        let app_on = app(s.clone());
+        register_catalogue(&s);
+        let count = |json: &serde_json::Value, name: &str| {
+            json["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["type"] == name)
+                .map(|t| t["contracts"].as_u64().unwrap())
+        };
+        let (_, json) = get_json(&app_on, "/api/v1/types").await;
+        assert_eq!(count(&json, "orders.PlaceOrder"), Some(1));
+        assert_eq!(count(&json, "orders.GetOrder"), Some(1));
+
+        // With the catalogue off there is no entry to link to.
+        s.config = Arc::new(Config {
+            otlp_endpoint: None,
+            catalog: false,
+            ..Config::default()
+        });
+        let (_, json) = get_json(&app(s), "/api/v1/types").await;
+        assert_eq!(count(&json, "orders.PlaceOrder"), Some(0));
+    }
+
+    #[tokio::test]
     async fn the_catalog_api_of_a_hub_with_the_catalogue_off_is_disabled() {
         let mut s = state();
         s.config = Arc::new(Config {
@@ -1790,7 +1894,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": false, "entries": [], "events": []})
+            serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": []})
         );
         let (status, json) = get_json(&app, "/api/v1/catalog/orders.PlaceOrder").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
