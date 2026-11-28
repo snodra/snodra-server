@@ -54,10 +54,10 @@ async fn register(
 ) -> FakeClient {
     let client = FakeClient::connect(addr).await;
     client
-        .send_raw_register(Register {
+        .send_raw_register(common::with_contracts(Register {
             shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
             ..client.register_message(service, &[], queries)
-        })
+        }))
         .await;
     client
 }
@@ -389,11 +389,11 @@ async fn register_subscriptions(
 ) -> FakeClient {
     let client = FakeClient::connect(addr).await;
     client
-        .send_raw_register(Register {
+        .send_raw_register(common::with_contracts(Register {
             shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
             subscription_query_types: subscriptions.iter().map(|s| s.to_string()).collect(),
             ..client.register_message(service, &[], exclusive)
-        })
+        }))
         .await;
     client
 }
@@ -567,10 +567,10 @@ async fn a_subscription_type_outside_the_query_lists_is_invalid_argument() {
 
     // A command is never a subscription type.
     let b1 = FakeClient::connect(addr).await;
-    b1.send_raw_register(Register {
+    b1.send_raw_register(common::with_contracts(Register {
         subscription_query_types: vec!["acct.Do".to_string()],
         ..b1.register_message("svc-b", &["acct.Do"], &[])
-    })
+    }))
     .await;
     let mut b1 = b1;
     let status = refused(&mut b1).await;
@@ -590,10 +590,10 @@ async fn the_only_instance_re_registering_with_another_flag_is_refused_until_the
 
     // The same stream re-registers the type as a plain query: refused like a change between
     // exclusive and shared, as the check runs against the owner entry it holds itself.
-    a1.send_raw_register(Register {
+    a1.send_raw_register(common::with_contracts(Register {
         subscription_query_types: Vec::new(),
         ..a1.register_message("svc-a", &[], &["acct.Watch"])
-    })
+    }))
     .await;
     let status = refused(&mut a1).await;
     assert_eq!(status.code(), tonic::Code::AlreadyExists, "{status:?}");

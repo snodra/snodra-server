@@ -11,9 +11,9 @@ use std::time::Duration;
 use snodra_server::config::Config;
 use snodra_server::proto::hub_client::HubClient;
 use snodra_server::proto::{
-    Cancel, ClientMessage, Credentials, Error, ErrorCode, Flow, Heartbeat, InstanceStatus, Permits,
-    Register, Reply, ReplyEnd, ReplyPart, Request, RequestKind, ServerMessage, client_message,
-    credentials, reply,
+    Cancel, ClientMessage, ContractKind, Credentials, Error, ErrorCode, Flow, Heartbeat,
+    InstanceStatus, MessageContract, Permits, Register, Reply, ReplyEnd, ReplyPart, Request,
+    RequestKind, ServerMessage, client_message, credentials, reply,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -163,6 +163,78 @@ fn dechunk(mut rest: &str) -> String {
 /// `Register.initial_permits` of a test client that should never run out.
 pub const PERMITS: u32 = 1024;
 
+/// A command contract for `type_name`: the catalogue is on, so every declared type needs one.
+fn command_contract(type_name: &str) -> MessageContract {
+    MessageContract {
+        r#type: type_name.to_string(),
+        kind: ContractKind::Command as i32,
+        shared: false,
+        subscription: false,
+        payload_version: 1,
+        response_version: 1,
+        payload_schema: br#"{"p":1}"#.to_vec(),
+        response_schema: br#"{"r":1}"#.to_vec(),
+        schema_override: false,
+    }
+}
+
+/// A query contract for `type_name`, `shared` when the type is a shared query type.
+fn query_contract(type_name: &str, shared: bool) -> MessageContract {
+    MessageContract {
+        r#type: type_name.to_string(),
+        kind: ContractKind::Query as i32,
+        shared,
+        subscription: false,
+        payload_version: 1,
+        response_version: 1,
+        payload_schema: br#"{"p":1}"#.to_vec(),
+        response_schema: br#"{"r":1}"#.to_vec(),
+        schema_override: false,
+    }
+}
+
+/// The contracts for `commands` (commands), `queries` (queries) and `shared` (shared queries),
+/// so a test `Register` that declares those lists satisfies the catalogue's one-contract-per-type
+/// rule.
+pub fn contracts_for(commands: &[&str], queries: &[&str], shared: &[&str]) -> Vec<MessageContract> {
+    commands
+        .iter()
+        .map(|t| command_contract(t))
+        .chain(queries.iter().map(|t| query_contract(t, false)))
+        .chain(shared.iter().map(|t| query_contract(t, true)))
+        .collect()
+}
+
+/// The contracts matching `reg`'s declared type lists (commands, queries, shared queries, and
+/// subscription queries), so a test `Register` satisfies the catalogue's contract checks.
+pub fn contracts_matching(reg: &Register) -> Vec<MessageContract> {
+    let sub_set: std::collections::HashSet<&str> = reg
+        .subscription_query_types
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    reg.command_types
+        .iter()
+        .map(|t| command_contract(t))
+        .chain(reg.query_types.iter().map(|t| {
+            let mut c = query_contract(t, false);
+            c.subscription = sub_set.contains(t.as_str());
+            c
+        }))
+        .chain(reg.shared_query_types.iter().map(|t| {
+            let mut c = query_contract(t, true);
+            c.subscription = sub_set.contains(t.as_str());
+            c
+        }))
+        .collect()
+}
+
+/// `reg` with a contract for each type its lists declare.
+pub fn with_contracts(mut reg: Register) -> Register {
+    reg.contracts = contracts_matching(&reg);
+    reg
+}
+
 pub struct FakeClient {
     pub tx: mpsc::Sender<ClientMessage>,
     pub rx: Streaming<ServerMessage>,
@@ -216,13 +288,15 @@ impl FakeClient {
         client
     }
 
-    /// The `Register` this client sends: a client version and [`PERMITS`] permits.
+    /// The `Register` this client sends: a client version, [`PERMITS`] permits and a contract for
+    /// every declared type (the catalogue is on).
     pub fn register_message(&self, service: &str, commands: &[&str], queries: &[&str]) -> Register {
         Register {
             service_name: service.to_string(),
             instance_id: self.instance_id.clone(),
             command_types: commands.iter().map(|s| s.to_string()).collect(),
             query_types: queries.iter().map(|s| s.to_string()).collect(),
+            contracts: contracts_for(commands, queries, &[]),
             client_version: "fake-client/1.0".to_string(),
             initial_permits: PERMITS,
             ..Register::default()
@@ -557,6 +631,7 @@ impl Spec<'_> {
             command_types: self.commands.iter().map(|s| s.to_string()).collect(),
             query_types: self.queries.iter().map(|s| s.to_string()).collect(),
             shared_query_types: self.shared.iter().map(|s| s.to_string()).collect(),
+            contracts: contracts_for(&self.commands, &self.queries, &self.shared),
             client_version: "fake-client/1.0".into(),
             credentials,
             initial_permits: if self.initial_permits == 0 {

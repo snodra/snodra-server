@@ -59,13 +59,13 @@ async fn register(
     initial_permits: u32,
 ) -> FakeClient {
     let client = FakeClient::connect(addr).await;
-    client
-        .send_raw_register(Register {
-            shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
-            initial_permits,
-            ..client.register_message(service, &[], queries)
-        })
-        .await;
+    let mut reg = Register {
+        shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
+        initial_permits,
+        ..client.register_message(service, &[], queries)
+    };
+    reg.contracts = common::contracts_matching(&reg);
+    client.send_raw_register(reg).await;
     client
 }
 

@@ -27,18 +27,19 @@ use crate::auth::{
     AuthMode, Authorizer, CredentialKind, Denied, Disposition, Expiry, Principal, Refresh,
     RefreshGate,
 };
+use crate::catalog::{CatalogError, ContractKey, EventKey, canonical_json};
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::mtls::PeerCertificate;
 use crate::proto::hub_server::Hub;
 use crate::proto::{
-    ClientMessage, Heartbeat, Register, ServerMessage, TopologyRequest, TopologyResponse,
-    client_message, server_message,
+    ClientMessage, ContractKind, Heartbeat, Register, ServerMessage, TopologyRequest,
+    TopologyResponse, client_message, server_message,
 };
 use crate::protocol;
 use crate::registry::{
-    ContractConflictReason, Placement, RegisterError, RegisteredTypes, Registry,
-    effective_load_factor,
+    ContractConflictReason, Kind, Placement, RegisterError, RegisteredContract, RegisteredEvent,
+    RegisteredTypes, Registry, effective_load_factor,
 };
 use crate::router::{OpenRefused, Router};
 use crate::session::{SessionMeta, Sessions, Superseded};
@@ -146,14 +147,109 @@ pub fn reevaluate_sessions(
     closed
 }
 
-/// Every type a `Register` handles: commands, queries and shared queries.
+/// Every type a `Register` handles: the types its contracts name plus the types it lists as
+/// commands, queries and shared queries, once each. The access check judges all of them, so a type
+/// listed without a contract, or a contract for an unlisted type, is judged before the registry
+/// refuses it.
 fn handled_types(reg: &Register) -> Vec<String> {
-    reg.command_types
+    let mut types: Vec<String> = Vec::new();
+    for t in reg
+        .contracts
         .iter()
+        .map(|c| &c.r#type)
+        .chain(&reg.command_types)
         .chain(&reg.query_types)
         .chain(&reg.shared_query_types)
-        .cloned()
-        .collect()
+    {
+        if !types.contains(t) {
+            types.push(t.clone());
+        }
+    }
+    types
+}
+
+/// Why a schema document was refused, without the document: the reason and the versions, ready for
+/// a `Status::invalid_argument` message.
+fn contract_schema_error(
+    type_name: &str,
+    payload_version: u32,
+    response_version: u32,
+    err: &CatalogError,
+) -> Status {
+    Status::invalid_argument(format!(
+        "contract {type_name} (payload {payload_version}, response {response_version}): {err}"
+    ))
+}
+
+fn event_schema_error(type_name: &str, payload_version: u32, err: &CatalogError) -> Status {
+    Status::invalid_argument(format!(
+        "event contract {type_name} (payload {payload_version}): {err}"
+    ))
+}
+
+/// Parses and validates the contracts and events a `Register` declares: each schema is
+/// canonicalised and checked against the limits, the kind of each contract must be command or
+/// query, and an event contract must name the event type its consumer registers. Returns the
+/// registry input, or the status to refuse the `Register` with. Nothing is stored here: the
+/// registry's own checks (kind agreement with the lists, one contract per type, live conflicts)
+/// run atomically in [`Registry::register_contracts`].
+fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Status> {
+    let mut contracts = Vec::with_capacity(reg.contracts.len());
+    for c in &reg.contracts {
+        let kind = match c.kind() {
+            ContractKind::Command => Kind::Command,
+            ContractKind::Query => Kind::Query,
+            ContractKind::Unspecified => {
+                return Err(Status::invalid_argument(format!(
+                    "contract {} has no kind",
+                    c.r#type
+                )));
+            }
+        };
+        let payload_schema = canonical_json(&c.payload_schema).map_err(|e| {
+            contract_schema_error(&c.r#type, c.payload_version, c.response_version, &e)
+        })?;
+        let response_schema = canonical_json(&c.response_schema).map_err(|e| {
+            contract_schema_error(&c.r#type, c.payload_version, c.response_version, &e)
+        })?;
+        contracts.push(RegisteredContract {
+            key: ContractKey {
+                type_name: c.r#type.clone(),
+                payload_version: c.payload_version,
+                response_version: c.response_version,
+            },
+            kind,
+            shared: c.shared,
+            subscription: c.subscription,
+            payload_schema,
+            response_schema,
+        });
+    }
+    let mut events = Vec::with_capacity(reg.event_contracts.len());
+    for e in &reg.event_contracts {
+        if e.r#type.is_empty() {
+            return Err(Status::invalid_argument(
+                "event contract has no type: a consumer must name the event type it registers",
+            ));
+        }
+        let payload_schema = canonical_json(&e.payload_schema)
+            .map_err(|err| event_schema_error(&e.r#type, e.payload_version, &err))?;
+        events.push(RegisteredEvent {
+            key: EventKey {
+                type_name: e.r#type.clone(),
+                payload_version: e.payload_version,
+            },
+            payload_schema,
+        });
+    }
+    Ok(RegisteredTypes {
+        command_types: reg.command_types.clone(),
+        query_types: reg.query_types.clone(),
+        shared_query_types: reg.shared_query_types.clone(),
+        subscription_query_types: reg.subscription_query_types.clone(),
+        contracts,
+        events,
+    })
 }
 
 /// Response stream; dropping it (the client went away, or hyper finished the body) cancels the
@@ -259,28 +355,25 @@ struct StreamCtx {
 impl StreamCtx {
     /// Registers `reg` while the session `token` is provably the current one for its instance
     /// id. `None` means the session was removed or replaced meanwhile (nothing was changed).
-    /// `placement` is the session's (from its first `Register`), not `reg`'s.
+    /// `placement` is the session's (from its first `Register`), not `reg`'s; `types` are the
+    /// validated contracts and events of this `Register` (see [`validated_registration`]).
     fn register(
         &self,
         token: u64,
         reg: &Register,
+        types: &RegisteredTypes,
         placement: &Placement,
     ) -> Option<Result<(), Status>> {
         let result = self
             .sessions
             .with_current(&self.context, &reg.instance_id, token, || {
-                self.registry.register_types(
+                self.registry.register_contracts(
                     &self.context,
                     &reg.instance_id,
                     &reg.service_name,
-                    &RegisteredTypes {
-                        command_types: reg.command_types.clone(),
-                        query_types: reg.query_types.clone(),
-                        shared_query_types: reg.shared_query_types.clone(),
-                        subscription_query_types: reg.subscription_query_types.clone(),
-                        contracts: Vec::new(),
-                    },
+                    types,
                     placement.clone(),
+                    true,
                 )
             })?;
         Some(match result {
@@ -291,7 +384,7 @@ impl StreamCtx {
                     token,
                     handled_types(reg),
                 );
-                // Never log `reg` itself: it may carry credentials.
+                // Never log `reg` itself (it may carry credentials) or the schemas.
                 info!(
                     service = %reg.service_name,
                     instance = %reg.instance_id,
@@ -299,6 +392,8 @@ impl StreamCtx {
                     queries = reg.query_types.len(),
                     shared_queries = reg.shared_query_types.len(),
                     subscription_queries = reg.subscription_query_types.len(),
+                    contracts = types.contracts.len(),
+                    events = types.events.len(),
                     client_version = %reg.client_version,
                     "register"
                 );
@@ -307,6 +402,28 @@ impl StreamCtx {
             Err(e) => {
                 warn!(error = %e, service = %reg.service_name, instance = %reg.instance_id, "register rejected");
                 Err(match e {
+                    RegisterError::ContractConflict {
+                        type_name,
+                        reason: ContractConflictReason::DifferentSchema,
+                    } => {
+                        // The conflicting versions are this Register's, read from its contracts:
+                        // a catalogue-on registration names every type exactly once.
+                        let versions = reg
+                            .contracts
+                            .iter()
+                            .find(|c| c.r#type == type_name)
+                            .map(|c| {
+                                format!(
+                                    " (payload {}, response {})",
+                                    c.payload_version.max(1),
+                                    c.response_version.max(1)
+                                )
+                            })
+                            .unwrap_or_default();
+                        Status::failed_precondition(format!(
+                            "type {type_name}{versions} already has a live contract with a different schema"
+                        ))
+                    }
                     RegisterError::DuplicateTypeAcrossKinds { .. }
                     | RegisterError::SharedAndExclusive { .. }
                     | RegisterError::SubscriptionNotAQuery { .. }
@@ -320,11 +437,9 @@ impl StreamCtx {
                     RegisterError::TypeOwnedByOtherService { .. }
                     | RegisterError::KindConflict { .. }
                     | RegisterError::SharingConflict { .. }
-                    | RegisterError::SubscriptionConflict { .. }
-                    | RegisterError::ContractConflict {
-                        reason: ContractConflictReason::DifferentSchema,
-                        ..
-                    } => Status::already_exists(e.to_string()),
+                    | RegisterError::SubscriptionConflict { .. } => {
+                        Status::already_exists(e.to_string())
+                    }
                 })
             }
         })
@@ -473,6 +588,16 @@ async fn run_stream(
             .await;
         return;
     }
+    // Validate the contracts and events before any session or registry state exists: a
+    // malformed or oversized schema refuses the handshake outright.
+    let types = match validated_registration(&first) {
+        Ok(types) => types,
+        Err(status) => {
+            warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), "register rejected");
+            let _ = tx.send(Err(status)).await;
+            return;
+        }
+    };
     let instance_id = first.instance_id.clone();
     let service = first.service_name.clone();
     // Access control: the credentials and the claimed service and types are judged
@@ -557,7 +682,7 @@ async fn run_stream(
     if let Some(old) = replaced {
         ctx.router.on_disconnect(&ctx.context, &instance_id, old);
     }
-    match ctx.register(token, &first, &placement) {
+    match ctx.register(token, &first, &types, &placement) {
         Some(Ok(())) => {}
         Some(Err(status)) => {
             // The replaced session's registration (if any) may still be in the registry; the
@@ -648,6 +773,17 @@ async fn run_stream(
                     reg.instance_id = instance_id.clone();
                     reg.service_name = service.clone();
                 }
+                // The contracts and events are validated before anything is recorded; a bad
+                // re-register closes the stream like a bad first `Register`.
+                let types = match validated_registration(&reg) {
+                    Ok(types) => types,
+                    Err(status) => {
+                        if let Some(tx) = out.upgrade() {
+                            let _ = tx.try_send(Err(status));
+                        }
+                        break;
+                    }
+                };
                 // A re-register may add types: they are judged against the current ACL too.
                 let denials =
                     ctx.auth
@@ -672,7 +808,7 @@ async fn run_stream(
                         Disposition::Allowed,
                     );
                 }
-                match ctx.register(token, &reg, &placement) {
+                match ctx.register(token, &reg, &types, &placement) {
                     Some(Ok(())) => {
                         // The same late judgement as after the first `Register`: a reload may
                         // have overtaken the check above (the recorded types it judged were the
@@ -838,8 +974,72 @@ async fn run_stream(
 mod tests {
     use super::*;
     use crate::auth::{Acl, AuthStatus, Principal, digest_of, hash_token};
+    use crate::proto::{EventContract, MessageContract};
     use crate::session::SessionMeta;
     use crate::telemetry::test_support::test_metrics;
+
+    /// A command contract for `type_name`, at payload and response version 1.
+    fn command_contract(type_name: &str) -> MessageContract {
+        MessageContract {
+            r#type: type_name.to_string(),
+            kind: ContractKind::Command as i32,
+            shared: false,
+            subscription: false,
+            payload_version: 1,
+            response_version: 1,
+            payload_schema: br#"{"a":1}"#.to_vec(),
+            response_schema: br#"{"b":1}"#.to_vec(),
+            schema_override: false,
+        }
+    }
+
+    /// A command contract for `type_name` with the given payload and response schemas, at version 1.
+    fn message_contract(type_name: &str, payload: &[u8], response: &[u8]) -> MessageContract {
+        MessageContract {
+            r#type: type_name.to_string(),
+            kind: ContractKind::Command as i32,
+            shared: false,
+            subscription: false,
+            payload_version: 1,
+            response_version: 1,
+            payload_schema: payload.to_vec(),
+            response_schema: response.to_vec(),
+            schema_override: false,
+        }
+    }
+
+    /// A `Register` for `instance_id`/`service` declaring `contracts` as command types and
+    /// `events` as event contracts.
+    fn register_with(
+        instance_id: &str,
+        service: &str,
+        contracts: Vec<MessageContract>,
+        events: Vec<EventContract>,
+    ) -> Register {
+        Register {
+            instance_id: instance_id.to_string(),
+            service_name: service.to_string(),
+            command_types: contracts.iter().map(|c| c.r#type.clone()).collect(),
+            contracts,
+            event_contracts: events,
+            initial_permits: 1024,
+            ..Register::default()
+        }
+    }
+
+    /// Opens a session `instance_id` of `service` and returns its token (the receiver is dropped;
+    /// registration never writes to it).
+    fn open_session(ctx: &StreamCtx, sessions: &Sessions, instance_id: &str, service: &str) -> u64 {
+        let (tx, _rx) = mpsc::channel(4);
+        sessions.insert(
+            &ctx.context,
+            instance_id,
+            service,
+            SessionMeta::default(),
+            tx,
+            CancellationToken::new(),
+        )
+    }
 
     fn acl(service: &str, handle: &str) -> Acl {
         Acl::parse(&format!(
@@ -1012,16 +1212,22 @@ mod tests {
             instance_id: "i1".into(),
             service_name: "orders".into(),
             command_types: vec!["orders.Place".into()],
+            contracts: vec![command_contract("orders.Place")],
             ..Register::default()
         };
+        let first_types = validated_registration(&first).unwrap();
         assert!(matches!(
-            ctx.register(token, &first, &Placement::default()),
+            ctx.register(token, &first, &first_types, &Placement::default()),
             Some(Ok(()))
         ));
 
         // Step 1: a re-register adds orders.Cancel; the ACL of the moment allows it.
         let second = Register {
             command_types: vec!["orders.Place".into(), "orders.Cancel".into()],
+            contracts: vec![
+                command_contract("orders.Place"),
+                command_contract("orders.Cancel"),
+            ],
             ..first.clone()
         };
         assert!(
@@ -1036,8 +1242,9 @@ mod tests {
         assert_eq!(reevaluate_sessions(&auth, &registry, &sessions, &router), 0);
         assert!(rx.try_recv().is_err());
         // Step 3: the stream records the registration it judged in step 1.
+        let second_types = validated_registration(&second).unwrap();
         assert!(matches!(
-            ctx.register(token, &second, &Placement::default()),
+            ctx.register(token, &second, &second_types, &Placement::default()),
             Some(Ok(()))
         ));
         // Step 4: the late judgement sees what the reload could not.
@@ -1109,5 +1316,311 @@ mod tests {
                 None
             );
         }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Contract and event registration (Task 4)
+
+    #[test]
+    fn handled_types_derive_from_the_contracts() {
+        let reg = register_with(
+            "i1",
+            "orders",
+            vec![command_contract("orders.Place")],
+            vec![],
+        );
+        assert_eq!(handled_types(&reg), ["orders.Place"]);
+        // A listed type with no contract is still judged (once), then refused by the registry; a
+        // contract for an unlisted type is judged too.
+        let mixed = Register {
+            command_types: vec!["orders.Place".into(), "orders.Cancel".into()],
+            contracts: vec![
+                command_contract("orders.Place"),
+                command_contract("orders.Ship"),
+            ],
+            ..Register::default()
+        };
+        assert_eq!(
+            handled_types(&mixed),
+            ["orders.Place", "orders.Ship", "orders.Cancel"]
+        );
+    }
+
+    #[test]
+    fn a_valid_contract_is_acked_and_catalogued() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let reg = register_with(
+            "i1",
+            "orders",
+            vec![message_contract(
+                "orders.PlaceOrder",
+                br#"{"v":1}"#,
+                br#"{"r":1}"#,
+            )],
+            vec![],
+        );
+        let types = validated_registration(&reg).unwrap();
+        assert!(matches!(
+            ctx.register(token, &reg, &types, &Placement::default()),
+            Some(Ok(()))
+        ));
+        let cat = registry.catalog();
+        assert_eq!(cat.len(), 1);
+        assert_eq!(cat[0].key.type_name, "orders.PlaceOrder");
+        assert_eq!(
+            (cat[0].key.payload_version, cat[0].key.response_version),
+            (1, 1)
+        );
+        assert_eq!(cat[0].payload_schema, r#"{"v":1}"#);
+        assert_eq!(cat[0].response_schema, r#"{"r":1}"#);
+        assert_eq!(cat[0].instances.len(), 1);
+        assert!(cat[0].instances.contains("i1"));
+    }
+
+    #[test]
+    fn a_type_listed_without_a_contract_is_refused() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let reg = Register {
+            instance_id: "i1".into(),
+            service_name: "orders".into(),
+            command_types: vec!["orders.PlaceOrder".into()],
+            initial_permits: 1024,
+            ..Register::default()
+        };
+        let types = validated_registration(&reg).unwrap();
+        let status = ctx
+            .register(token, &reg, &types, &Placement::default())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.message().contains("orders.PlaceOrder"),
+            "{}",
+            status.message()
+        );
+        assert!(
+            status.message().contains("without a contract"),
+            "{}",
+            status.message()
+        );
+        // All-or-nothing: nothing was recorded.
+        assert_eq!(registry.service_of(&ctx.context, "i1"), None);
+        assert!(registry.catalog().is_empty());
+    }
+
+    #[test]
+    fn a_malformed_or_oversized_schema_is_refused() {
+        for (payload, response) in [
+            (&b"not json"[..], &br#"{"r":1}"#[..]),
+            (&br#"[]"#[..], &br#"{"r":1}"#[..]),
+            (&br#"{"v":1}"#[..], &b"[]"[..]),
+        ] {
+            let reg = register_with(
+                "i1",
+                "orders",
+                vec![message_contract("orders.PlaceOrder", payload, response)],
+                vec![],
+            );
+            let status = validated_registration(&reg).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(
+                status.message().contains("orders.PlaceOrder"),
+                "{}",
+                status.message()
+            );
+            assert!(
+                status.message().contains("payload 1, response 1"),
+                "{}",
+                status.message()
+            );
+            assert!(
+                status.message().contains("not a JSON object"),
+                "{}",
+                status.message()
+            );
+        }
+        // Oversized: a 64 KiB document is accepted, one byte more is refused.
+        let exact = format!(
+            "{{\"a\":\"{}\"}}",
+            "x".repeat(crate::catalog::MAX_SCHEMA_BYTES - 8)
+        );
+        let over = format!(
+            "{{\"a\":\"{}\"}}",
+            "x".repeat(crate::catalog::MAX_SCHEMA_BYTES - 7)
+        );
+        let ok = register_with(
+            "i1",
+            "orders",
+            vec![message_contract(
+                "orders.PlaceOrder",
+                exact.as_bytes(),
+                br#"{"r":1}"#,
+            )],
+            vec![],
+        );
+        assert!(validated_registration(&ok).is_ok());
+        let bad = register_with(
+            "i1",
+            "orders",
+            vec![message_contract(
+                "orders.PlaceOrder",
+                over.as_bytes(),
+                br#"{"r":1}"#,
+            )],
+            vec![],
+        );
+        let status = validated_registration(&bad).unwrap_err();
+        assert!(
+            status.message().contains("larger than 64 KiB"),
+            "{}",
+            status.message()
+        );
+    }
+
+    #[test]
+    fn a_conflicting_live_contract_is_refused_with_no_partial_registration() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let first = register_with(
+            "i1",
+            "orders",
+            vec![message_contract(
+                "orders.PlaceOrder",
+                br#"{"v":1}"#,
+                br#"{"r":1}"#,
+            )],
+            vec![],
+        );
+        let types = validated_registration(&first).unwrap();
+        assert!(matches!(
+            ctx.register(token, &first, &types, &Placement::default()),
+            Some(Ok(()))
+        ));
+
+        let token2 = open_session(&ctx, &sessions, "i2", "orders");
+        let second = register_with(
+            "i2",
+            "orders",
+            vec![message_contract(
+                "orders.PlaceOrder",
+                br#"{"v":2}"#,
+                br#"{"r":1}"#,
+            )],
+            vec![],
+        );
+        let types2 = validated_registration(&second).unwrap();
+        let status = ctx
+            .register(token2, &second, &types2, &Placement::default())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("orders.PlaceOrder"),
+            "{}",
+            status.message()
+        );
+        assert!(
+            status.message().contains("payload 1, response 1"),
+            "{}",
+            status.message()
+        );
+        assert!(
+            status.message().contains("different schema"),
+            "{}",
+            status.message()
+        );
+        // No partial registration: only the first instance serves the contract.
+        assert_eq!(registry.service_of(&ctx.context, "i2"), None);
+        assert_eq!(registry.catalog().len(), 1);
+        assert!(registry.catalog()[0].instances.contains("i1"));
+        assert!(!registry.catalog()[0].instances.contains("i2"));
+    }
+
+    #[test]
+    fn a_contract_with_an_unspecified_kind_is_refused() {
+        let mut c = command_contract("orders.PlaceOrder");
+        c.kind = ContractKind::Unspecified as i32;
+        let reg = register_with("i1", "orders", vec![c], vec![]);
+        let status = validated_registration(&reg).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("no kind"), "{}", status.message());
+    }
+
+    #[test]
+    fn an_event_contract_is_catalogued_and_stripped_with_its_consumer() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let reg = register_with(
+            "i1",
+            "orders",
+            vec![],
+            vec![EventContract {
+                r#type: "orders.OrderPlaced".into(),
+                payload_version: 2,
+                payload_schema: br#"{"orderId":"string"}"#.to_vec(),
+                schema_override: false,
+            }],
+        );
+        let types = validated_registration(&reg).unwrap();
+        assert!(matches!(
+            ctx.register(token, &reg, &types, &Placement::default()),
+            Some(Ok(()))
+        ));
+        // Events are catalogued but never command/query contracts.
+        assert!(registry.catalog().is_empty());
+        let events = registry.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].key.type_name, "orders.OrderPlaced");
+        assert_eq!(events[0].key.payload_version, 2);
+        assert_eq!(events[0].payload_schema, r#"{"orderId":"string"}"#);
+        assert!(events[0].instances.contains("i1"));
+        // The last consumer strips it.
+        registry.unregister(&ctx.context, "i1", Instant::now());
+        assert!(registry.events().is_empty());
+    }
+
+    #[test]
+    fn an_event_contract_without_a_type_is_refused() {
+        let reg = register_with(
+            "i1",
+            "orders",
+            vec![],
+            vec![EventContract {
+                r#type: String::new(),
+                payload_version: 1,
+                payload_schema: br#"{"a":1}"#.to_vec(),
+                schema_override: false,
+            }],
+        );
+        let status = validated_registration(&reg).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("no type"), "{}", status.message());
+    }
+
+    #[test]
+    fn a_declared_contract_version_of_zero_reads_as_one() {
+        let (auth, registry, sessions, router, _m) = parts(AuthMode::Off, Acl::default());
+        let ctx = stream_ctx(&auth, &registry, &sessions, &router);
+        let token = open_session(&ctx, &sessions, "i1", "orders");
+        let mut c = message_contract("orders.PlaceOrder", br#"{"v":1}"#, br#"{"r":1}"#);
+        c.payload_version = 0;
+        c.response_version = 0;
+        let reg = register_with("i1", "orders", vec![c], vec![]);
+        let types = validated_registration(&reg).unwrap();
+        assert!(matches!(
+            ctx.register(token, &reg, &types, &Placement::default()),
+            Some(Ok(()))
+        ));
+        let cat = registry.catalog();
+        assert_eq!(
+            (cat[0].key.payload_version, cat[0].key.response_version),
+            (1, 1)
+        );
     }
 }

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh64::xxh64;
 
-use crate::catalog::{Contract, ContractKey, schema_hash};
+use crate::catalog::{Contract, ContractKey, EventEntry, EventKey, schema_hash};
 use crate::context::ContextId;
 use crate::proto::ContractKind;
 
@@ -126,6 +126,9 @@ pub struct RegisteredTypes {
     /// either refused ([`RegisterError::MissingContract`]) or left name-only, per
     /// [`Registry::register_contracts`].
     pub contracts: Vec<RegisteredContract>,
+    /// One contract per consumed event type (see [`RegisteredEvent`]). Events are catalogued but
+    /// never routed; empty when the client consumes no events.
+    pub events: Vec<RegisteredEvent>,
 }
 
 /// The contract one `Register` declares for a command or query type: its versions and the
@@ -142,6 +145,17 @@ pub struct RegisteredContract {
     pub payload_schema: String,
     /// Canonical JSON Schema document of the response.
     pub response_schema: String,
+}
+
+/// The contract one `Register` declares for an event type it consumes: the event type's payload
+/// version and the canonical JSON Schema of the event payload. Events have no response and are
+/// never routed through the hub; they are catalogued for display only. A version of 0 reads as 1
+/// at this boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredEvent {
+    pub key: EventKey,
+    /// Canonical JSON Schema document of the payload ([`crate::catalog::canonical_json`] output).
+    pub payload_schema: String,
 }
 
 /// What the registry decided for a request.
@@ -486,6 +500,8 @@ struct InstanceEntry {
     /// The contracts this instance serves, one per handled type (empty when the catalogue is off
     /// and no contract was declared).
     contracts: Vec<ContractKey>,
+    /// The event contracts this instance consumes (empty when it consumes none).
+    events: Vec<EventKey>,
     placement: Placement,
 }
 
@@ -512,6 +528,15 @@ impl ContractEntry {
     }
 }
 
+/// One live event contract `(type, payload version)` and the instances consuming it. Events are
+/// catalogued but never routed.
+struct EventRecord {
+    payload_schema: String,
+    /// Instance id -> service name. Never empty while the record is in the map (the last consumer
+    /// to leave strips it).
+    instances: BTreeMap<String, String>,
+}
+
 #[derive(Default)]
 struct Inner {
     types: HashMap<String, Owner>,
@@ -519,6 +544,8 @@ struct Inner {
     instances: HashMap<InstanceId, InstanceEntry>,
     /// Sorted by [`ContractKey`], so [`Registry::catalog`] lists contracts in order.
     contracts: BTreeMap<ContractKey, ContractEntry>,
+    /// Sorted by [`EventKey`], so [`Registry::events`] lists event contracts in order.
+    events: BTreeMap<EventKey, EventRecord>,
 }
 
 impl Inner {
@@ -547,6 +574,16 @@ impl Inner {
             });
             if empty {
                 self.contracts.remove(key);
+            }
+        }
+        // Strip an event contract the instance was its last consumer of.
+        for key in &entry.events {
+            let empty = self.events.get_mut(key).is_some_and(|e| {
+                e.instances.remove(instance_id);
+                e.instances.is_empty()
+            });
+            if empty {
+                self.events.remove(key);
             }
         }
         if let Some(svc) = self.services.get_mut(&entry.service) {
@@ -618,6 +655,7 @@ impl Registry {
             shared_query_types: Vec::new(),
             subscription_query_types: Vec::new(),
             contracts: Vec::new(),
+            events: Vec::new(),
         };
         self.register_types(ctx, instance_id, service, &types, placement)
     }
@@ -814,6 +852,32 @@ impl Registry {
                 });
             }
         }
+        // Event contracts: consumed events are catalogued but never routed. A version of 0 reads
+        // as 1, one contract per event type, and a live event with the same key but different
+        // content is refused as a whole.
+        let mut events: Vec<(EventKey, String)> = Vec::new();
+        let mut seen_events: HashMap<&str, ()> = HashMap::new();
+        for e in &types.events {
+            let key = EventKey {
+                type_name: e.key.type_name.clone(),
+                payload_version: resolve_version(e.key.payload_version),
+            };
+            if seen_events.insert(e.key.type_name.as_str(), ()).is_some() {
+                return Err(RegisterError::ContractConflict {
+                    type_name: key.type_name.clone(),
+                    reason: ContractConflictReason::Duplicate,
+                });
+            }
+            if let Some(live) = inner.events.get(&key)
+                && live.payload_schema != e.payload_schema
+            {
+                return Err(RegisterError::ContractConflict {
+                    type_name: key.type_name.clone(),
+                    reason: ContractConflictReason::DifferentSchema,
+                });
+            }
+            events.push((key, e.payload_schema.clone()));
+        }
 
         let now = Instant::now();
         inner.remove_instance(instance_id, now);
@@ -863,6 +927,21 @@ impl Registry {
                 .add(instance_id, vnodes_for(placement.load_factor));
             instance_contracts.push(key);
         }
+        let mut instance_events: Vec<EventKey> = Vec::new();
+        for (key, payload_schema) in events {
+            let entry = inner
+                .events
+                .entry(key.clone())
+                .or_insert_with(|| EventRecord {
+                    payload_schema: payload_schema.clone(),
+                    instances: BTreeMap::new(),
+                });
+            entry
+                .instances
+                .entry(instance_id.to_string())
+                .or_insert_with(|| service.to_string());
+            instance_events.push(key);
+        }
 
         inner.instances.insert(
             instance_id.to_string(),
@@ -878,6 +957,7 @@ impl Registry {
                     .map(|(t, k, _, _)| (t.clone(), k))
                     .collect(),
                 contracts: instance_contracts,
+                events: instance_events,
                 placement,
             },
         );
@@ -1394,6 +1474,23 @@ impl Registry {
                 response_hash: schema_hash(&c.response_schema),
                 services: c.instances.values().cloned().collect(),
                 instances: c.instances.keys().cloned().collect(),
+            })
+            .collect()
+    }
+
+    /// Every live event contract, sorted by type, then payload version. The catalogue API reads
+    /// this snapshot; an event with no consumer is stripped.
+    pub fn events(&self) -> Vec<EventEntry> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .events
+            .iter()
+            .map(|(key, e)| EventEntry {
+                key: key.clone(),
+                payload_schema: e.payload_schema.clone(),
+                payload_hash: schema_hash(&e.payload_schema),
+                services: e.instances.values().cloned().collect(),
+                instances: e.instances.keys().cloned().collect(),
             })
             .collect()
     }
@@ -2815,5 +2912,106 @@ mod tests {
             r.pick_for(&D, "orders.PlaceOrder", 2, 2, ""),
             Err(PickError::UnknownType)
         );
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Event contracts
+
+    fn event(t: &str, pv: u32, payload: &str) -> RegisteredEvent {
+        RegisteredEvent {
+            key: EventKey {
+                type_name: t.to_string(),
+                payload_version: pv,
+            },
+            payload_schema: payload.to_string(),
+        }
+    }
+
+    fn reg_events(
+        r: &Registry,
+        id: &str,
+        service: &str,
+        events: Vec<RegisteredEvent>,
+    ) -> Result<(), RegisterError> {
+        let types = RegisteredTypes {
+            events,
+            ..RegisteredTypes::default()
+        };
+        r.register_contracts(&D, id, service, &types, Placement::default(), true)
+    }
+
+    #[test]
+    fn an_event_contract_is_registered_listed_and_stripped() {
+        let r = reg();
+        reg_events(
+            &r,
+            "a",
+            "orders",
+            vec![event("orders.OrderPlaced", 2, r#"{"orderId":"string"}"#)],
+        )
+        .unwrap();
+        reg_events(
+            &r,
+            "b",
+            "orders",
+            vec![event("orders.OrderPlaced", 2, r#"{"orderId":"string"}"#)],
+        )
+        .unwrap();
+        // Events are catalogued separately from command/query contracts, keyed by (type, version).
+        assert!(r.catalog().is_empty());
+        let events = r.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].key.type_name, "orders.OrderPlaced");
+        assert_eq!(events[0].key.payload_version, 2);
+        assert_eq!(events[0].payload_schema, r#"{"orderId":"string"}"#);
+        assert_eq!(events[0].services, BTreeSet::from(["orders".to_string()]));
+        assert_eq!(
+            events[0].instances,
+            BTreeSet::from(["a".to_string(), "b".to_string()])
+        );
+        // The last consumer strips it.
+        r.unregister(&D, "a", Instant::now());
+        assert_eq!(r.events()[0].instances, BTreeSet::from(["b".to_string()]));
+        r.unregister(&D, "b", Instant::now());
+        assert!(r.events().is_empty());
+    }
+
+    #[test]
+    fn an_event_version_of_zero_reads_as_one_and_a_conflict_is_refused() {
+        let r = reg();
+        reg_events(
+            &r,
+            "a",
+            "orders",
+            vec![event("orders.OrderPlaced", 0, r#"{"orderId":"string"}"#)],
+        )
+        .unwrap();
+        let versions: Vec<u32> = r.events().iter().map(|e| e.key.payload_version).collect();
+        assert_eq!(versions, [1], "0 reads as 1");
+        // A different schema for the same live event is refused atomically.
+        let err = reg_events(
+            &r,
+            "b",
+            "orders",
+            vec![event("orders.OrderPlaced", 1, r#"{"other":1}"#)],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RegisterError::ContractConflict {
+                type_name: "orders.OrderPlaced".into(),
+                reason: ContractConflictReason::DifferentSchema,
+            }
+        );
+        assert_eq!(r.service_of(&D, "b"), None);
+        // An identical document is idempotent.
+        reg_events(
+            &r,
+            "b",
+            "orders",
+            vec![event("orders.OrderPlaced", 1, r#"{"orderId":"string"}"#)],
+        )
+        .unwrap();
+        assert_eq!(r.events()[0].instances.len(), 2);
     }
 }

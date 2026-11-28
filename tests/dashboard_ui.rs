@@ -343,6 +343,7 @@ async fn a_shared_query_type_shows_every_owner_and_a_shared_badge() {
         client
             .send_raw_register(snodra_server::proto::Register {
                 shared_query_types: vec!["search.FindAnything".to_string()],
+                contracts: common::contracts_for(&[], &[], &["search.FindAnything"]),
                 ..client.register_message(service, &[], &[])
             })
             .await;

@@ -52,17 +52,17 @@ async fn register(
     shared: &[&str],
 ) -> FakeClient {
     let client = FakeClient::connect(addr).await;
-    client
-        .send_raw_register(Register {
-            shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
-            subscription_query_types: queries
-                .iter()
-                .chain(shared)
-                .map(|s| s.to_string())
-                .collect(),
-            ..client.register_message(service, &[], queries)
-        })
-        .await;
+    let mut reg = Register {
+        shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
+        subscription_query_types: queries
+            .iter()
+            .chain(shared)
+            .map(|s| s.to_string())
+            .collect(),
+        ..client.register_message(service, &[], queries)
+    };
+    reg.contracts = common::contracts_matching(&reg);
+    client.send_raw_register(reg).await;
     client
 }
 
@@ -75,12 +75,12 @@ async fn register_plain(
     shared: &[&str],
 ) -> FakeClient {
     let client = FakeClient::connect(addr).await;
-    client
-        .send_raw_register(Register {
-            shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
-            ..client.register_message(service, &[], queries)
-        })
-        .await;
+    let mut reg = Register {
+        shared_query_types: shared.iter().map(|s| s.to_string()).collect(),
+        ..client.register_message(service, &[], queries)
+    };
+    reg.contracts = common::contracts_matching(&reg);
+    client.send_raw_register(reg).await;
     client
 }
 
