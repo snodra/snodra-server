@@ -284,7 +284,8 @@ pub struct SchemaConflict {
     /// When it was refused.
     pub at: Instant,
     pub contract: ConflictingContract,
-    /// The service and instance that were refused (cut to a bounded length).
+    /// The contract's type name, the refused service and instance, and the live services are cut
+    /// to a bounded length: a client chose them.
     pub service: String,
     pub instance: String,
     /// The services serving the live contract, sorted.
@@ -655,7 +656,14 @@ struct Inner {
 }
 
 impl Inner {
-    fn record_conflict(&mut self, conflict: SchemaConflict) {
+    fn record_conflict(&mut self, mut conflict: SchemaConflict) {
+        match &mut conflict.contract {
+            ConflictingContract::Message(k) => k.type_name = clip(&k.type_name),
+            ConflictingContract::Event(k) => k.type_name = clip(&k.type_name),
+        }
+        for service in &mut conflict.live_services {
+            *service = clip(service);
+        }
         if self.conflicts.len() == MAX_CONFLICTS {
             self.conflicts.pop_front();
         }
@@ -3084,6 +3092,66 @@ mod tests {
         assert!(newest.contract.is_event());
         assert_eq!(newest.live_services, ["audit"]);
         assert_eq!(newest.instance, "e2");
+    }
+
+    #[test]
+    fn a_recorded_conflict_caps_every_client_chosen_name() {
+        let r = reg();
+        let long = |c: char| c.to_string().repeat(300);
+        let (kind_type, event_type) = (format!("t.{}", long('a')), format!("e.{}", long('b')));
+        let register = |id: &str, service: &str, schema: &str| {
+            let mut find = contract(&kind_type, 1, 1, schema, "{}");
+            find.kind = Kind::Query;
+            find.shared = true;
+            r.register_contracts(
+                &D,
+                id,
+                service,
+                &RegisteredTypes {
+                    shared_query_types: vec![kind_type.clone()],
+                    contracts: vec![find],
+                    events: vec![event(&event_type, 1, schema)],
+                    ..RegisteredTypes::default()
+                },
+                Placement::default(),
+                true,
+            )
+        };
+        register("i1", &long('s'), r#"{"v":1}"#).unwrap();
+        let err = register(&long('i'), &long('r'), r#"{"v":2}"#).unwrap_err();
+        // The refused client is told the whole name.
+        assert!(err.to_string().contains(&kind_type), "{err}");
+
+        let c = &r.conflicts()[0];
+        let ConflictingContract::Message(key) = &c.contract else {
+            panic!("a contract conflict: {c:?}");
+        };
+        assert_eq!(key.type_name.chars().count(), 128);
+        assert!(kind_type.starts_with(&key.type_name));
+        assert_eq!(c.service.chars().count(), 128);
+        assert_eq!(c.instance.chars().count(), 128);
+        assert_eq!(c.live_services[0].chars().count(), 128);
+
+        // An event type is capped the same way.
+        let other = |schema: &str| {
+            r.register_contracts(
+                &D,
+                "e2",
+                "audit",
+                &RegisteredTypes {
+                    events: vec![event(&event_type, 1, schema)],
+                    ..RegisteredTypes::default()
+                },
+                Placement::default(),
+                true,
+            )
+        };
+        other(r#"{"v":3}"#).unwrap_err();
+        let c = &r.conflicts()[0];
+        let ConflictingContract::Event(key) = &c.contract else {
+            panic!("an event conflict: {c:?}");
+        };
+        assert_eq!(key.type_name.chars().count(), 128);
     }
 
     #[test]
