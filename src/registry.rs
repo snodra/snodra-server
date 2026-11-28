@@ -1522,10 +1522,13 @@ impl Registry {
             .collect()
     }
 
-    /// The `(payload_version, response_version)` of every live contract of `type_name`, sorted.
-    /// Empty when no instance serves the type. Unlike [`Registry::catalog`] it clones no schema,
-    /// so the router can name the live versions in a `NO_HANDLER` answer cheaply.
-    pub fn live_versions(&self, ctx: &ContextId, type_name: &str) -> Vec<(u32, u32)> {
+    /// Why a contract-aware pick found no instance, read under one lock: the
+    /// `(payload_version, response_version)` of every live contract of `type_name`, sorted, and
+    /// the name-only error of the type. Contracts are stripped when their last instance leaves,
+    /// while the type's owner stays through `owner_grace`, so the error is
+    /// [`PickError::NoLiveInstance`] naming the owner then, and [`PickError::UnknownType`] for a
+    /// type nobody owns. No schema is cloned.
+    pub fn unserved(&self, ctx: &ContextId, type_name: &str) -> (Vec<(u32, u32)>, PickError) {
         check_context(ctx);
         let inner = self.inner.lock().unwrap();
         let lowest = ContractKey {
@@ -1533,12 +1536,17 @@ impl Registry {
             payload_version: 0,
             response_version: 0,
         };
-        inner
+        let live = inner
             .contracts
             .range(lowest..)
             .take_while(|(key, _)| key.type_name == type_name)
             .map(|(key, _)| (key.payload_version, key.response_version))
-            .collect()
+            .collect();
+        let error = inner
+            .types
+            .get(type_name)
+            .map_or(PickError::UnknownType, Owner::no_live_instance);
+        (live, error)
     }
 
     /// Every live event contract, sorted by type, then payload version. The catalogue API reads
@@ -2536,7 +2544,7 @@ mod tests {
     }
 
     #[test]
-    fn live_versions_lists_the_contracts_of_one_type_only() {
+    fn unserved_lists_the_live_contracts_of_one_type_only() {
         let r = Registry::new(Duration::from_secs(60));
         reg_contracts(
             &r,
@@ -2565,8 +2573,24 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(r.live_versions(&D, "orders.Place"), [(1, 1), (2, 2)]);
-        assert!(r.live_versions(&D, "orders.Nope").is_empty());
+        let (live, _) = r.unserved(&D, "orders.Place");
+        assert_eq!(live, [(1, 1), (2, 2)]);
+        assert_eq!(
+            r.unserved(&D, "orders.Nope"),
+            (Vec::new(), PickError::UnknownType)
+        );
+        let now = Instant::now();
+        r.unregister(&D, "a1", now);
+        r.unregister(&D, "a2", now);
+        assert_eq!(
+            r.unserved(&D, "orders.Place"),
+            (
+                Vec::new(),
+                PickError::NoLiveInstance {
+                    service: "A".into()
+                }
+            )
+        );
     }
 
     fn candidate_ids_for(r: &Registry, t: &str, pv: u32, rv: u32) -> Vec<String> {

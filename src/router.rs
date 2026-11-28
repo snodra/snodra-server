@@ -617,16 +617,24 @@ pub(crate) const PAYLOAD_VERSION_HEADER: &str = "snodra-schema-version";
 pub(crate) const RESPONSE_VERSION_HEADER: &str = "snodra-response-schema-version";
 
 /// The `(payload_version, response_version)` contract a request addresses, read from its reserved
-/// headers. An absent header reads as 1; `0`, a negative number, a non-number or a value that
-/// overflows `u32` is an invalid request, answered with the returned message. The headers stay in
-/// the request: handlers receive them unchanged.
+/// headers. An absent header reads as 1. A present one is ASCII decimal digits without a sign,
+/// a leading zero or whitespace (`[1-9][0-9]*`) that fits `u32`; anything else is an invalid
+/// request, answered with the returned message. The headers stay in the request: handlers
+/// receive them unchanged.
 pub(crate) fn contract_versions(
     headers: &HashMap<String, String>,
 ) -> Result<(u32, u32), &'static str> {
     fn read(headers: &HashMap<String, String>, name: &str) -> Option<u32> {
         match headers.get(name) {
             None => Some(1),
-            Some(v) => v.parse::<u32>().ok().filter(|n| *n > 0),
+            Some(v) if v.starts_with(|c: char| c.is_ascii_digit() && c != '0') => {
+                if v.bytes().all(|b| b.is_ascii_digit()) {
+                    v.parse::<u32>().ok()
+                } else {
+                    None
+                }
+            }
+            Some(_) => None,
         }
     }
     let payload = read(headers, PAYLOAD_VERSION_HEADER)
@@ -1431,7 +1439,9 @@ impl Router {
     }
 
     /// The `NO_HANDLER` text of a failed pick: a type with live contracts but none at the
-    /// requested versions names both, anything else is [`no_handler_message`].
+    /// requested versions names both; a type with no live contract at all (nobody owns it, or its
+    /// owner lost its last instance inside the grace) is [`no_handler_message`] of the name-only
+    /// error, whatever versions were requested.
     fn no_handler_text(
         &self,
         ctx: &ContextId,
@@ -1439,13 +1449,15 @@ impl Router {
         versions: (u32, u32),
         e: PickError,
     ) -> String {
-        if e == PickError::UnknownType {
-            let live = self.registry.live_versions(ctx, type_name);
-            if !live.is_empty() {
-                return unserved_contract_message(type_name, versions, &live);
-            }
+        if e != PickError::UnknownType {
+            return no_handler_message(type_name, e);
         }
-        no_handler_message(type_name, e)
+        let (live, name_only) = self.registry.unserved(ctx, type_name);
+        if live.is_empty() {
+            no_handler_message(type_name, name_only)
+        } else {
+            unserved_contract_message(type_name, versions, &live)
+        }
     }
 
     /// Routes a request that never left the hub again, because the instance it waited for left
@@ -1475,6 +1487,8 @@ impl Router {
             );
             return;
         }
+        // Validated when the request came in; a default keeps a server from panicking on a
+        // request that somehow no longer parses.
         let versions = contract_versions(&req.headers).unwrap_or((1, 1));
         let handler = match self.pick_handler(ctx, &sender, &req.r#type, versions, &req.routing_key)
         {
@@ -4371,7 +4385,24 @@ mod tests {
         assert_eq!(h(&BOTH), Ok((2, 2)));
         assert_eq!(h(&[("snodra-schema-version", "3")]), Ok((3, 1)));
         assert_eq!(h(&[("snodra-response-schema-version", "4")]), Ok((1, 4)));
-        for bad in ["0", "-1", "abc", "", "1.5", "4294967296", " 1"] {
+        assert_eq!(
+            h(&[("snodra-schema-version", "4294967295")]),
+            Ok((u32::MAX, 1))
+        );
+        for bad in [
+            "0",
+            "-1",
+            "abc",
+            "",
+            "1.5",
+            "4294967296",
+            " 1",
+            "1 ",
+            "+1",
+            "007",
+            "01",
+            "٣",
+        ] {
             assert!(h(&[("snodra-schema-version", bad)]).is_err(), "{bad:?}");
             assert!(
                 h(&[("snodra-response-schema-version", bad)]).is_err(),
@@ -4451,6 +4482,43 @@ mod tests {
             .route(&D, "s1", versioned("r1", "orders.Nope", &BOTH));
         let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
         assert_eq!(msg, "no handler registered for type orders.Nope");
+    }
+
+    #[tokio::test]
+    async fn a_version_less_request_in_the_owner_grace_names_the_owner_service() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        f.router
+            .registry
+            .unregister(&D, "new", std::time::Instant::now());
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Place", &[]));
+        let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
+        assert_eq!(msg, "owner known, no instance for service orders");
+    }
+
+    #[tokio::test]
+    async fn a_versioned_request_in_the_owner_grace_names_the_owner_service() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        f.router
+            .registry
+            .unregister(&D, "new", std::time::Instant::now());
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Place", &BOTH));
+        let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
+        assert_eq!(msg, "owner known, no instance for service orders");
+    }
+
+    #[tokio::test]
+    async fn after_the_owner_grace_the_type_is_unknown() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        let now = std::time::Instant::now();
+        f.router.registry.unregister(&D, "new", now);
+        let later = now + f.router.config.owner_grace + Duration::from_secs(1);
+        assert!(f.router.registry.sweep(later) > 0);
+        f.router
+            .route(&D, "s1", versioned("r1", "orders.Place", &BOTH));
+        let msg = expect_error(&mut f.sender_rx, "r1", ErrorCode::NoHandler);
+        assert_eq!(msg, "no handler registered for type orders.Place");
     }
 
     #[tokio::test]
