@@ -644,6 +644,12 @@ pub(crate) fn contract_versions(
     Ok((payload, response))
 }
 
+/// The contract versions of a request that already passed [`contract_versions`] on its way in.
+/// The default only keeps a server from panicking on a request that somehow no longer parses.
+fn request_versions(req: &Request) -> (u32, u32) {
+    contract_versions(&req.headers).unwrap_or((1, 1))
+}
+
 fn versions_label((payload, response): (u32, u32)) -> String {
     format!("payload {payload} response {response}")
 }
@@ -1487,9 +1493,7 @@ impl Router {
             );
             return;
         }
-        // Validated when the request came in; a default keeps a server from panicking on a
-        // request that somehow no longer parses.
-        let versions = contract_versions(&req.headers).unwrap_or((1, 1));
+        let versions = request_versions(&req);
         let handler = match self.pick_handler(ctx, &sender, &req.r#type, versions, &req.routing_key)
         {
             Ok((_, handler)) => handler,
@@ -2072,14 +2076,18 @@ impl Router {
                 message,
             );
         }
+        let versions = request_versions(&req);
         let ScatterPool {
             kind,
             subscription,
             targets,
-        } = match self.registry.scatter_targets(ctx, &type_name) {
+        } = match self
+            .registry
+            .scatter_targets_for(ctx, &type_name, versions.0, versions.1)
+        {
             Ok(found) => found,
             Err(e) => {
-                let message = no_handler_message(&type_name, e);
+                let message = self.no_handler_text(ctx, &type_name, versions, e);
                 return reject(req_kind, ErrorCode::NoHandler, Outcome::NoHandler, message);
             }
         };
@@ -2452,10 +2460,14 @@ impl Router {
             let message = for_queries(&type_name);
             return self.reject_mode(&m, req_kind, ErrorCode::InvalidRequest, message);
         }
-        let pool = match self.registry.stream_candidates(ctx, &type_name) {
+        let versions = request_versions(&req);
+        let pool = match self
+            .registry
+            .stream_candidates_for(ctx, &type_name, versions.0, versions.1)
+        {
             Ok(pool) => pool,
             Err(e) => {
-                let message = no_handler_message(&type_name, e);
+                let message = self.no_handler_text(ctx, &type_name, versions, e);
                 return self.reject_mode(&m, req_kind, ErrorCode::NoHandler, message);
             }
         };
@@ -3127,10 +3139,14 @@ impl Router {
                 return None;
             }
         }
-        let pool = match self.registry.stream_candidates(ctx, &type_name) {
+        let versions = request_versions(&req);
+        let pool = match self
+            .registry
+            .stream_candidates_for(ctx, &type_name, versions.0, versions.1)
+        {
             Ok(pool) => pool,
             Err(e) => {
-                let message = no_handler_message(&type_name, e);
+                let message = self.no_handler_text(ctx, &type_name, versions, e);
                 {
                     self.reject_mode(&m, req_kind, ErrorCode::NoHandler, message);
                     return None;
@@ -4319,10 +4335,15 @@ mod tests {
             };
             let types = RegisteredTypes {
                 command_types: vec!["orders.Place".into()],
-                query_types: vec!["orders.Find".into()],
+                query_types: vec!["orders.Find".into(), "orders.Watch".into()],
+                subscription_query_types: vec!["orders.Watch".into()],
                 contracts: vec![
                     contract("orders.Place", Kind::Command),
                     contract("orders.Find", Kind::Query),
+                    RegisteredContract {
+                        subscription: true,
+                        ..contract("orders.Watch", Kind::Query)
+                    },
                 ],
                 ..RegisteredTypes::default()
             };
@@ -4568,6 +4589,266 @@ mod tests {
             "new-b"
         };
         assert_eq!(forwarded(f.rx.get_mut(owner).unwrap()), ["again"]);
+    }
+
+    fn moded(id: &str, type_name: &str, mode: RequestMode, headers: &[(&str, &str)]) -> Request {
+        Request {
+            kind: RequestKind::Query as i32,
+            mode: mode as i32,
+            ..versioned(id, type_name, headers)
+        }
+    }
+
+    const NEW_AND_OLD: [(&str, u32, u32); 4] = [
+        ("old-a", 1, 1),
+        ("old-b", 1, 1),
+        ("new-a", 2, 2),
+        ("new-b", 2, 2),
+    ];
+
+    #[tokio::test]
+    async fn a_scatter_gather_reaches_only_the_instances_of_its_contract() {
+        let mut f = contracts_fixture(&NEW_AND_OLD);
+        f.router.route(
+            &D,
+            "s1",
+            moded("g1", "orders.Find", RequestMode::ScatterGather, &[]),
+        );
+        assert_eq!(forwarded(f.rx.get_mut("old-a").unwrap()), ["g1#0"]);
+        assert_eq!(forwarded(f.rx.get_mut("old-b").unwrap()), ["g1#1"]);
+        assert!(forwarded(f.rx.get_mut("new-a").unwrap()).is_empty());
+        assert!(forwarded(f.rx.get_mut("new-b").unwrap()).is_empty());
+        f.router.route(
+            &D,
+            "s1",
+            moded("g2", "orders.Find", RequestMode::ScatterGather, &BOTH),
+        );
+        assert!(forwarded(f.rx.get_mut("old-a").unwrap()).is_empty());
+        assert!(forwarded(f.rx.get_mut("old-b").unwrap()).is_empty());
+        assert_eq!(forwarded(f.rx.get_mut("new-a").unwrap()), ["g2#0"]);
+        assert_eq!(forwarded(f.rx.get_mut("new-b").unwrap()), ["g2#1"]);
+    }
+
+    #[tokio::test]
+    async fn a_streaming_query_reaches_only_the_instances_of_its_contract() {
+        let mut f = contracts_fixture(&NEW_AND_OLD);
+        for i in 0..6 {
+            f.router.route(
+                &D,
+                "s1",
+                moded(
+                    &format!("t{i}"),
+                    "orders.Find",
+                    RequestMode::Streaming,
+                    &BOTH,
+                ),
+            );
+        }
+        assert!(forwarded(f.rx.get_mut("old-a").unwrap()).is_empty());
+        assert!(forwarded(f.rx.get_mut("old-b").unwrap()).is_empty());
+        let a = forwarded(f.rx.get_mut("new-a").unwrap());
+        let b = forwarded(f.rx.get_mut("new-b").unwrap());
+        assert_eq!(a.len() + b.len(), 6);
+        assert!(!a.is_empty() && !b.is_empty(), "the pool rotates");
+        f.router.route(
+            &D,
+            "s1",
+            moded("u1", "orders.Find", RequestMode::Streaming, &[]),
+        );
+        let old = forwarded(f.rx.get_mut("old-a").unwrap()).len()
+            + forwarded(f.rx.get_mut("old-b").unwrap()).len();
+        assert_eq!(old, 1);
+        assert!(forwarded(f.rx.get_mut("new-a").unwrap()).is_empty());
+        assert!(forwarded(f.rx.get_mut("new-b").unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_subscription_and_its_updates_stay_on_its_contract() {
+        let mut f = contracts_fixture(&NEW_AND_OLD);
+        f.router.route(
+            &D,
+            "s1",
+            moded("w1", "orders.Watch", RequestMode::Subscription, &BOTH),
+        );
+        assert!(forwarded(f.rx.get_mut("old-a").unwrap()).is_empty());
+        assert!(forwarded(f.rx.get_mut("old-b").unwrap()).is_empty());
+        let mut seen: Vec<(&str, String)> = Vec::new();
+        for h in ["new-a", "new-b"] {
+            for id in forwarded(f.rx.get_mut(h).unwrap()) {
+                seen.push((h, id));
+            }
+        }
+        let initial = seen
+            .iter()
+            .find(|(_, id)| id == "w1#0")
+            .expect("an initial request")
+            .0;
+        let mut targets: Vec<_> = seen.iter().filter(|(_, id)| id != "w1#0").collect();
+        targets.sort();
+        assert_eq!(
+            targets,
+            [
+                &("new-a", "w1#1".to_string()),
+                &("new-b", "w1#2".to_string())
+            ]
+        );
+
+        f.router.on_reply(
+            &D,
+            initial,
+            Reply {
+                request_id: "w1#0".into(),
+                result: Some(reply::Result::Payload(b"first".to_vec())),
+            },
+        );
+        f.router.on_stream_part(
+            &D,
+            "new-a",
+            ReplyPart {
+                request_id: "w1#1".into(),
+                payload: b"update".to_vec(),
+                seq: 1,
+                ..ReplyPart::default()
+            },
+        );
+        let mut payloads = Vec::new();
+        while let Ok(Ok(m)) = f.sender_rx.try_recv() {
+            if let Some(server_message::Message::Part(p)) = m.message {
+                assert_eq!(p.request_id, "w1");
+                payloads.push(p.payload);
+            }
+        }
+        assert_eq!(payloads, [b"first".to_vec(), b"update".to_vec()]);
+        assert!(forwarded(f.rx.get_mut("old-a").unwrap()).is_empty());
+        assert!(forwarded(f.rx.get_mut("old-b").unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_type_live_only_at_the_second_version_refuses_the_first_in_every_mode() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        for (n, (type_name, mode)) in [
+            ("orders.Find", RequestMode::ScatterGather),
+            ("orders.Find", RequestMode::Streaming),
+            ("orders.Watch", RequestMode::Subscription),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("m{n}");
+            f.router.route(&D, "s1", moded(&id, type_name, mode, &[]));
+            let msg = expect_error(&mut f.sender_rx, &id, ErrorCode::NoHandler);
+            assert_eq!(
+                msg,
+                format!(
+                    "no handler for {type_name} payload 1 response 1; live: payload 2 response 2"
+                )
+            );
+        }
+        assert_eq!(f.router.in_flight(), 0);
+        assert!(forwarded(f.rx.get_mut("new").unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mixed_pair_is_refused_in_every_mode() {
+        let mut f = contracts_fixture(&[("old", 1, 1), ("new", 2, 2)]);
+        let mixed = [
+            ("snodra-schema-version", "1"),
+            ("snodra-response-schema-version", "2"),
+        ];
+        for (n, (type_name, mode)) in [
+            ("orders.Find", RequestMode::ScatterGather),
+            ("orders.Find", RequestMode::Streaming),
+            ("orders.Watch", RequestMode::Subscription),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("m{n}");
+            f.router
+                .route(&D, "s1", moded(&id, type_name, mode, &mixed));
+            let msg = expect_error(&mut f.sender_rx, &id, ErrorCode::NoHandler);
+            assert_eq!(
+                msg,
+                format!(
+                    "no handler for {type_name} payload 1 response 2; live: payload 1 response 1, payload 2 response 2"
+                )
+            );
+        }
+        assert_eq!(f.router.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_modes_keep_the_name_only_answers_for_unknown_and_orphaned_types() {
+        let mut f = contracts_fixture(&[("new", 2, 2)]);
+        let modes = [
+            RequestMode::ScatterGather,
+            RequestMode::Streaming,
+            RequestMode::Subscription,
+        ];
+        for (n, mode) in modes.into_iter().enumerate() {
+            let id = format!("u{n}");
+            f.router
+                .route(&D, "s1", moded(&id, "orders.Nope", mode, &BOTH));
+            let msg = expect_error(&mut f.sender_rx, &id, ErrorCode::NoHandler);
+            assert_eq!(msg, "no handler registered for type orders.Nope");
+        }
+        f.router
+            .registry
+            .unregister(&D, "new", std::time::Instant::now());
+        for (n, mode) in modes.into_iter().enumerate() {
+            let id = format!("g{n}");
+            f.router
+                .route(&D, "s1", moded(&id, "orders.Find", mode, &BOTH));
+            let msg = expect_error(&mut f.sender_rx, &id, ErrorCode::NoHandler);
+            assert_eq!(msg, "owner known, no instance for service orders");
+        }
+        assert_eq!(f.router.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_version_header_is_refused_before_any_mode() {
+        let mut f = contracts_fixture(&[("old", 1, 1)]);
+        for (n, mode) in [
+            RequestMode::ScatterGather,
+            RequestMode::Streaming,
+            RequestMode::Subscription,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("i{n}");
+            f.router.route(
+                &D,
+                "s1",
+                moded(
+                    &id,
+                    "orders.Find",
+                    mode,
+                    &[("snodra-schema-version", "abc")],
+                ),
+            );
+            expect_error(&mut f.sender_rx, &id, ErrorCode::InvalidRequest);
+        }
+        assert!(forwarded(f.rx.get_mut("old").unwrap()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_subscription_flag_is_read_per_contract() {
+        let mut f = contracts_fixture(&[("old", 1, 1)]);
+        f.router.route(
+            &D,
+            "s1",
+            moded("g1", "orders.Watch", RequestMode::ScatterGather, &[]),
+        );
+        let msg = expect_error(&mut f.sender_rx, "g1", ErrorCode::InvalidRequest);
+        assert!(msg.contains("subscription"), "{msg}");
+        f.router.route(
+            &D,
+            "s1",
+            moded("t1", "orders.Find", RequestMode::Subscription, &[]),
+        );
+        let msg = expect_error(&mut f.sender_rx, "t1", ErrorCode::InvalidRequest);
+        assert!(msg.contains("not a subscription type"), "{msg}");
     }
 
     #[tokio::test]
