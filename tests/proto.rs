@@ -17,8 +17,8 @@ fn register_round_trips_contracts() {
         contracts: vec![MessageContract {
             r#type: "orders.PlaceOrder".into(),
             kind: ContractKind::Command as i32,
-            shared: false,
-            subscription: false,
+            shared: true,
+            subscription: true,
             payload_version: 1,
             response_version: 1,
             payload_schema: schema("PlaceOrder"),
@@ -29,7 +29,7 @@ fn register_round_trips_contracts() {
             r#type: "orders.OrderPlaced".into(),
             payload_version: 2,
             payload_schema: schema("OrderPlaced"),
-            schema_override: false,
+            schema_override: true,
         }],
         ..Register::default()
     };
@@ -38,6 +38,10 @@ fn register_round_trips_contracts() {
     let decoded = Register::decode(&encoded[..]).expect("decode");
 
     assert_eq!(decoded, register);
+    assert!(decoded.contracts[0].shared);
+    assert!(decoded.contracts[0].subscription);
+    assert!(decoded.contracts[0].schema_override);
+    assert!(decoded.event_contracts[0].schema_override);
 }
 
 #[test]
