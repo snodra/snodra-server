@@ -31,7 +31,7 @@ state, and the server only routes.
 - **Deadlines, retries and flow control** enforced at the router, not in every client.
 - **Multi-server** without server-to-server traffic: every instance is independent.
 - **Authentication** by static token, an OAuth2/OIDC JWT or mTLS, with per-service ACLs.
-- **Dashboard**: live topology, types, processors, streams and the event browser, served from the same binary.
+- **Dashboard**: live topology, types, the schema catalogue, processors, streams and the event browser, served from the same binary.
 - **One protocol, four clients**: the Kotlin, Rust, Go and Python libraries speak `snodra.hub.v1`.
 
 ## Run it

@@ -6,6 +6,7 @@ import * as api from './api.js';
 import { badge, fill, h } from './dom.js';
 import * as fmt from './format.js';
 import { hideTip } from './graph.js';
+import catalog from './pages/catalog.js';
 import deadLetters from './pages/deadletters.js';
 import events from './pages/events.js';
 import * as hubs from './hubs.js';
@@ -33,6 +34,7 @@ const PAGES = [
   overview,
   services,
   types,
+  catalog,
   processors,
   deadLetters,
   events,

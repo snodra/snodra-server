@@ -296,6 +296,7 @@ async fn every_page_renders_in_a_headless_browser_without_console_messages() {
         ("overview", "aria-label=\"Traffic graph"),
         ("services", "Instances of service-b"),
         ("types", "examples.CountGreetings"),
+        ("catalog", "examples.CountGreetings"),
         ("settings", "SNODRA_SERVER_EDGE_STATS_WINDOW"),
         ("processors", "No service reports event processors"),
         ("dead-letters", "No processor keeps dead letters"),
@@ -1340,6 +1341,98 @@ async fn the_dead_letters_page_lists_a_processors_letters_through_the_hub() {
     );
     let _ = std::fs::remove_dir_all(&profiles);
     drop(b1);
+}
+
+/// The Catalogue page lists the live contracts and events, opens a row to its formatted schemas
+/// as text (a hostile name or schema never becomes markup), and says so when nothing is live.
+#[tokio::test]
+async fn the_catalogue_page_lists_contracts_and_events_and_opens_their_schemas() {
+    use snodra_server::proto::{ContractKind, EventContract, MessageContract, Register};
+    let Some(browser) = browser() else {
+        eprintln!("no Chrome or Chromium found: headless check skipped");
+        return;
+    };
+    let (grpc, http) = common::start_hub_with_http(config()).await;
+    let http: SocketAddr = http.unwrap();
+    let profiles =
+        std::env::temp_dir().join(format!("snodra-server-ui-catalog-{}", std::process::id()));
+
+    let (dom, _) = rendered(&browser, http, "catalog", &profiles.join("empty")).await;
+    assert!(
+        dom.contains("No live contracts. Services publish their contracts when they register."),
+        "{dom}"
+    );
+
+    let mut c = FakeClient::connect(grpc).await;
+    let reg = Register {
+        instance_id: c.instance_id.clone(),
+        service_name: "orders-service".into(),
+        command_types: vec!["orders.PlaceOrder".into()],
+        contracts: vec![MessageContract {
+            r#type: "orders.PlaceOrder".into(),
+            kind: ContractKind::Command as i32,
+            payload_version: 2,
+            response_version: 1,
+            payload_schema:
+                br#"{"properties":{"note":{"description":"<b>not markup</b>"}},"type":"object"}"#
+                    .to_vec(),
+            response_schema: br#"{"type":"object"}"#.to_vec(),
+            ..MessageContract::default()
+        }],
+        event_contracts: vec![EventContract {
+            r#type: "orders.OrderPlaced".into(),
+            payload_version: 3,
+            payload_schema: br#"{"type":"object"}"#.to_vec(),
+            schema_override: false,
+        }],
+        initial_permits: common::PERMITS,
+        client_version: "fake-client/1.0".into(),
+        ..Register::default()
+    };
+    c.send_raw_register(reg).await;
+    c.expect_ack().await;
+
+    let (dom, _) = rendered(&browser, http, "catalog", &profiles.join("closed")).await;
+    for marker in [
+        "aria-label=\"Contracts\"",
+        "aria-label=\"Events\"",
+        ">orders.PlaceOrder</button>",
+        ">orders.OrderPlaced</button>",
+        ">v2</td>",
+        ">v3</td>",
+        "orders-service",
+    ] {
+        assert!(dom.contains(marker), "{marker:?} missing in {dom}");
+    }
+    assert!(!dom.contains("not markup"), "schemas are collapsed: {dom}");
+
+    let (dom, _) = rendered(
+        &browser,
+        http,
+        "catalog?open=c:orders.PlaceOrder@2.1,e:orders.OrderPlaced@3",
+        &profiles.join("open"),
+    )
+    .await;
+    for marker in [
+        "Payload v2",
+        "Response v1",
+        "Event v3",
+        "&lt;b&gt;not markup&lt;/b&gt;",
+    ] {
+        assert!(dom.contains(marker), "{marker:?} missing in {dom}");
+    }
+    assert!(!dom.contains("<b>not markup"), "{dom}");
+
+    let (dom, _) = rendered(
+        &browser,
+        http,
+        "catalog?q=nothing-like-this",
+        &profiles.join("filtered"),
+    )
+    .await;
+    assert!(dom.contains("Nothing matches the filter."), "{dom}");
+    let _ = std::fs::remove_dir_all(&profiles);
+    drop(c);
 }
 
 #[test]

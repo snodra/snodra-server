@@ -605,3 +605,15 @@ pre.payload {
   border: 1px solid var(--hairline);
   border-radius: 6px;
 }
+
+/* Catalogue --------------------------------------------------------------------- */
+
+table.data.catalog { min-width: 760px; }
+.schemas {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+.schema { min-width: 0; }
+.schema-head { margin-bottom: 4px; font-size: 12.5px; }
+.schema-head code { color: var(--ink-2); }

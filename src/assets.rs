@@ -137,6 +137,20 @@ mod tests {
     }
 
     #[test]
+    fn the_catalogue_page_is_embedded_and_registered_in_the_navigation() {
+        assert!(names().iter().any(|n| n == "pages/catalog.js"));
+        let app = Assets::get("app.js").expect("app.js is embedded");
+        let app = String::from_utf8_lossy(&app.data);
+        assert!(app.contains("from './pages/catalog.js'"));
+        assert!(app.contains("  catalog,\n"));
+        let page = Assets::get("pages/catalog.js").expect("catalog.js is embedded");
+        let page = String::from_utf8_lossy(&page.data);
+        assert!(page.contains("id: 'catalog'"));
+        assert!(page.contains("title: 'Catalogue'"));
+        assert!(page.contains("ctx.api.get('catalog')"));
+    }
+
+    #[test]
     fn content_types_by_extension() {
         assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
         assert_eq!(
