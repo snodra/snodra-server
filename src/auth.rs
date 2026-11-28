@@ -1608,6 +1608,41 @@ impl Authorizer {
         peer: Option<&[u8]>,
         dashboard: Option<&Secret>,
     ) -> Result<(), Status> {
+        self.check_read(
+            "topology_unauthenticated",
+            "Topology",
+            presented,
+            peer,
+            dashboard,
+        )
+    }
+
+    /// Judges a gRPC `Catalog` call carrying `presented` (the bearer token, if any) and the
+    /// client certificate `peer` (DER) of its connection. The catalogue exposes every contract
+    /// schema, so it reads like a client of the hub; there is no per-type ACL, any caller the
+    /// hub knows may read it all:
+    ///
+    /// * `enforce`: an ACL token, a service's JWT or a certificate that names a service with a
+    ///   `[[service]]` table; anything else is `UNAUTHENTICATED`.
+    /// * `permissive`: an unauthenticated call is allowed, logged and counted as
+    ///   `catalog_unauthenticated`.
+    /// * `off`: always allowed.
+    pub fn check_catalog_peer(
+        &self,
+        presented: Option<&str>,
+        peer: Option<&[u8]>,
+    ) -> Result<(), Status> {
+        self.check_read("catalog_unauthenticated", "Catalog", presented, peer, None)
+    }
+
+    fn check_read(
+        &self,
+        reason: &'static str,
+        call: &'static str,
+        presented: Option<&str>,
+        peer: Option<&[u8]>,
+        dashboard: Option<&Secret>,
+    ) -> Result<(), Status> {
         let unauthenticated = || Status::unauthenticated("unauthenticated");
         let dashboard_ok = dashboard.is_some_and(|d| d.matches(presented));
         if self.mode == AuthMode::Off {
@@ -1630,12 +1665,11 @@ impl Authorizer {
         if self.mode == AuthMode::Enforce || dashboard.is_some() {
             return Err(unauthenticated());
         }
-        self.metrics
-            .auth_violation("topology_unauthenticated", "unknown");
-        if self.may_log("topology_unauthenticated") {
+        self.metrics.auth_violation(reason, "unknown");
+        if self.may_log(reason) {
             warn!(
-                reason = "topology_unauthenticated",
-                "auth violation (permissive, allowed): Topology without a valid token"
+                reason,
+                "auth violation (permissive, allowed): {call} without a valid token"
             );
         }
         Ok(())
@@ -2064,6 +2098,42 @@ contexts = ["default"]
             a.check_topology(None, Some(&dash)).unwrap_err().code(),
             tonic::Code::Unauthenticated
         );
+    }
+
+    #[test]
+    fn enforce_catalog_needs_an_acl_token() {
+        let (a, m) = authorizer(AuthMode::Enforce);
+        for presented in [None, Some("not-a-token")] {
+            assert_eq!(
+                a.check_catalog_peer(presented, None).unwrap_err().code(),
+                tonic::Code::Unauthenticated
+            );
+        }
+        assert!(a.check_catalog_peer(Some("tok-billing"), None).is_ok());
+        assert_eq!(m.counter_total("snodra_server_auth_violations_total"), None);
+    }
+
+    #[test]
+    fn permissive_catalog_allows_and_counts_an_unauthenticated_call() {
+        let (a, m) = authorizer(AuthMode::Permissive);
+        assert!(a.check_catalog_peer(None, None).is_ok());
+        assert!(a.check_catalog_peer(Some("nope"), None).is_ok());
+        assert!(a.check_catalog_peer(Some("tok-orders"), None).is_ok());
+        assert_eq!(
+            m.counter(
+                "snodra_server_auth_violations_total",
+                "reason",
+                "catalog_unauthenticated"
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn off_catalog_is_open() {
+        let (a, m) = authorizer(AuthMode::Off);
+        assert!(a.check_catalog_peer(None, None).is_ok());
+        assert_eq!(m.counter_total("snodra_server_auth_violations_total"), None);
     }
 
     #[test]

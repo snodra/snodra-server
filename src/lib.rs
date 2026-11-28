@@ -6,6 +6,7 @@ pub mod assets;
 pub mod auth;
 pub mod catalog;
 pub mod catalog_api;
+pub mod catalog_service;
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -45,6 +46,7 @@ use anyhow::Context;
 use auth::Authorizer;
 use client::Target;
 use config::Config;
+use proto::catalog_server::CatalogServer;
 use proto::hub_server::HubServer;
 use registry::Registry;
 use router::Router;
@@ -275,6 +277,11 @@ pub async fn serve_with_shutdown(
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter.set_serving::<HubServer<HubService>>().await;
 
+    let catalog = catalog_service::CatalogService {
+        registry: Arc::clone(&registry),
+        auth: Arc::clone(&auth),
+    };
+
     let hub = HubService {
         registry: Arc::clone(&registry),
         sessions: Arc::clone(&sessions),
@@ -329,7 +336,8 @@ pub async fn serve_with_shutdown(
         .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
         .add_service(health_service)
-        .add_service(HubServer::new(hub));
+        .add_service(HubServer::new(hub))
+        .add_service(CatalogServer::new(catalog));
     type Served =
         std::pin::Pin<Box<dyn Future<Output = Result<(), tonic::transport::Error>> + Send>>;
     let server: Served = match &grpc_tls {
