@@ -38,7 +38,7 @@ state, and the server only routes.
 ## Run it
 
 ```sh
-docker run --rm -p 7000:7000 -p 7001:7001 -e SNODRA_SERVER_CATALOG=off snodra/snodra-server:0.7.1
+docker run --rm -p 7000:7000 -p 7001:7001 -e SNODRA_SERVER_CATALOG=off snodra/snodra-server:0.8.0
 ```
 
 gRPC is on `7000`, the dashboard on <http://localhost:7001>. `SNODRA_SERVER_CATALOG=off` is there because the
