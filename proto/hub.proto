@@ -569,7 +569,9 @@ message DeadLetterSummary {
 }
 
 message DeadLetterRetryOutcome {
-  // Retried, Duplicate, Failed, Blocked, NotRetriable or NotFound.
+  // Retried, Duplicate, Failed, Blocked, Skipped, NotRetriable or NotFound. Skipped: the letter
+  // names another schema version than the processor consumes; it was deleted without running the
+  // handler.
   string result = 1;
   // Failed: the error (at most 512 bytes); Blocked: the head letter's id.
   string detail = 2;

@@ -282,8 +282,8 @@ impl LetterView {
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RetryView {
-    /// `Retried`, `Duplicate`, `Failed`, `Blocked`, `NotRetriable` or `NotFound`, as the instance
-    /// said.
+    /// `Retried`, `Duplicate`, `Failed`, `Blocked`, `Skipped`, `NotRetriable` or `NotFound`, as the
+    /// instance said.
     pub result: String,
     pub detail: String,
 }
@@ -407,7 +407,7 @@ impl Answer {
         match self {
             Self::Ok(_) | Self::Reset(_) | Self::Letters(_) | Self::RetryAll(_) => Verdict::Ok,
             Self::Retry(r) => match r.result.as_str() {
-                "Retried" | "Duplicate" | "Failed" => Verdict::Ok,
+                "Retried" | "Duplicate" | "Failed" | "Skipped" => Verdict::Ok,
                 "Blocked" | "NotRetriable" => Verdict::Conflict,
                 "NotFound" => Verdict::NotFound,
                 _ => Verdict::Failed,
@@ -1687,6 +1687,7 @@ mod tests {
             ("Retried", Verdict::Ok),
             ("Duplicate", Verdict::Ok),
             ("Failed", Verdict::Ok),
+            ("Skipped", Verdict::Ok),
             ("Blocked", Verdict::Conflict),
             ("NotRetriable", Verdict::Conflict),
             ("NotFound", Verdict::NotFound),
