@@ -219,3 +219,18 @@ async fn a_client_certificate_for_a_plain_text_target_is_refused() {
         assert!(text.contains("needs TLS"), "{mode}: {text}");
     }
 }
+
+#[test]
+fn help_names_off_as_the_auth_mode_default() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_snodra-server"))
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let line = text
+        .lines()
+        .find(|l| l.contains("--auth-mode"))
+        .expect("--auth-mode line in --help");
+    assert!(line.contains("SNODRA_SERVER_AUTH_MODE, off"), "{line}");
+}

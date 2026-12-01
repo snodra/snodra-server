@@ -22,7 +22,7 @@ SETTINGS: every one is also an SNODRA_SERVER_* environment variable, and a flag 
   --log <filter>                  tracing filter                   (SNODRA_SERVER_LOG, info)
   --log-format <text|json>        log lines for a terminal or a collector (SNODRA_SERVER_LOG_FORMAT, text)
   --otlp-endpoint <url|\"\">        OTLP/gRPC endpoint, empty: no telemetry (SNODRA_SERVER_OTLP_ENDPOINT, off)
-  --auth-mode <off|permissive|enforce>                             (SNODRA_SERVER_AUTH_MODE, permissive)
+  --auth-mode <off|permissive|enforce>                             (SNODRA_SERVER_AUTH_MODE, off)
   --acl-file <path>               token digests and their rights   (SNODRA_SERVER_ACL_FILE)
   --dashboard-token-file <path>   bearer token of the read API     (SNODRA_SERVER_DASHBOARD_TOKEN_FILE)
   --write-token-file <path>       bearer token of the controls     (SNODRA_SERVER_DASHBOARD_WRITE_TOKEN_FILE)
