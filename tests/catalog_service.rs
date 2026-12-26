@@ -1059,3 +1059,94 @@ async fn no_handler_is_not_counted() {
         (0, 0)
     );
 }
+
+/// Sends a heartbeat and reads up to its echo: everything `c` sent before it was handled.
+async fn echo(c: &mut FakeClient, n: i64) {
+    c.heartbeat(n).await;
+    loop {
+        if let Some(server_message::Message::Heartbeat(h)) =
+            c.next().await.unwrap().unwrap().message
+            && h.sent_at_ms == n
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn usage_counts_a_streaming_query_once() {
+    let addr = start_hub(Config::default()).await;
+    let mut handler = FakeClient::register(addr, "search", &[], &["search.Find"]).await;
+    let mut sender = FakeClient::register(addr, "web", &[], &[]).await;
+    let mut message = FakeClient::request("s1", RequestKind::Query, "search.Find", "", 2_000);
+    if let Some(client_message::Message::Request(r)) = message.message.as_mut() {
+        r.mode = RequestMode::Streaming as i32;
+    }
+    sender.tx.send(message).await.unwrap();
+    let target = handed(&mut handler).await;
+    assert_eq!(target, "s1#1");
+    // Every part and the end belong to the one routed request.
+    for seq in 0..3 {
+        handler
+            .tx
+            .send(FakeClient::part_ok(&target, seq, b"{}"))
+            .await
+            .unwrap();
+    }
+    handler
+        .tx
+        .send(FakeClient::end(&target, None))
+        .await
+        .unwrap();
+    loop {
+        match sender.next().await.unwrap().unwrap().message {
+            Some(server_message::Message::End(_)) => break,
+            Some(server_message::Message::Part(_) | server_message::Message::Heartbeat(_)) => {}
+            other => panic!("expected parts and an end, got {other:?}"),
+        }
+    }
+
+    let mut catalog = client(addr).await;
+    assert_eq!(usage_of(&mut catalog, "search.Find", (1, 1)).await.0, 1);
+}
+
+#[tokio::test]
+async fn usage_counts_a_request_routed_again_after_a_queue_once() {
+    let addr = start_hub(Config::default()).await;
+    // One permit: the first request is forwarded to `a`, the second waits in its queue.
+    let mut a = FakeClient::register_flow(addr, "orders", &["orders.PlaceOrder"], 1, &[]).await;
+    a.expect_ack().await;
+    let mut sender = FakeClient::register(addr, "web", &[], &[]).await;
+    for id in ["forwarded", "queued"] {
+        sender
+            .tx
+            .send(FakeClient::request(
+                id,
+                RequestKind::Command,
+                "orders.PlaceOrder",
+                "",
+                5_000,
+            ))
+            .await
+            .unwrap();
+    }
+    echo(&mut sender, 1).await; // both routed
+    assert_eq!(handed(&mut a).await, "forwarded");
+
+    // A second instance comes up, then `a` leaves: the queued request is routed again to `b`.
+    let mut b = FakeClient::register(addr, "orders", &["orders.PlaceOrder"], &[]).await;
+    drop(a);
+    assert_eq!(handed(&mut b).await, "queued");
+    let error = sender.expect_error().await;
+    assert_eq!(
+        (error.request_id.as_str(), error.code()),
+        ("forwarded", ErrorCode::HandlerDisconnected)
+    );
+
+    let mut catalog = client(addr).await;
+    assert_eq!(
+        usage_of(&mut catalog, "orders.PlaceOrder", (1, 1)).await.0,
+        2,
+        "two requests, the one routed again counted once"
+    );
+}
