@@ -504,11 +504,18 @@ async fn watch_reports_added_changed_removed() {
     // The last one leaves: REMOVED.
     drop(second);
     for (type_name, version) in [("orders.GetOrder", 2), ("orders.PlaceOrder", 1)] {
-        let (op, t, v, _) = summary(&next_change(&mut stream).await.unwrap());
+        let removed = next_change(&mut stream).await.unwrap();
+        let (op, t, v, instances) = summary(&removed);
         assert_eq!(
             (op, t.as_str(), v),
             (CatalogChangeOp::Removed, type_name, version)
         );
+        // The subject as it was, with no instance and no service left.
+        assert!(instances.is_empty());
+        let Some(catalog_change::Subject::Entry(entry)) = &removed.subject else {
+            panic!("a contract, got {removed:?}");
+        };
+        assert!(entry.services.is_empty());
     }
 
     // A new contract: ADDED.
@@ -655,9 +662,9 @@ async fn watch_lagging_watcher_is_closed() {
         .unwrap()
         .into_inner();
 
-    // 550 moves of B, two changes each (orders.Big CHANGED, orders.Small ADDED or REMOVED): 1100
+    // 1500 moves of B, two changes each (orders.Big CHANGED, orders.Small ADDED or REMOVED): 3000
     // changes, the watcher reading none of them.
-    for i in 0..550 {
+    for i in 0..1500 {
         let reg = if i % 2 == 0 {
             single(&b_id, "orders.Big", &big)
         } else {
@@ -673,7 +680,7 @@ async fn watch_lagging_watcher_is_closed() {
             Ok(_) => read += 1,
             Err(status) => break status,
         }
-        assert!(read < 1100, "the lagging watcher was never closed");
+        assert!(read < 3000, "the lagging watcher was never closed");
     };
     assert_eq!(status.code(), Code::ResourceExhausted);
     assert_eq!(status.message(), "catalog watcher fell behind; watch again");
