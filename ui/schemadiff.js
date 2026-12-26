@@ -26,7 +26,11 @@ function canonical(v) {
   return JSON.stringify(v) ?? 'null';
 }
 
-const same = (a, b) => canonical(a) === canonical(b);
+/** Equal documents; a missing keyword (`undefined`) equals only another missing one, never `null`. */
+const same = (a, b) => (a === undefined || b === undefined ? a === b : canonical(a) === canonical(b));
+
+/** `o[key]` when `o` has it as its own member: never an inherited `constructor` or `toString`. */
+const own = (o, key) => (Object.hasOwn(o, key) ? o[key] : undefined);
 const show = (v) => canonical(v);
 
 /** One JSON Pointer segment. */
@@ -81,13 +85,13 @@ function properties(out, path, a, b) {
     return;
   }
   for (const name of Object.keys(y)) {
-    if (!(name in x)) out.push({ path: path + seg(name), change: 'added', detail: `property ${name} added` });
+    if (!Object.hasOwn(x, name)) out.push({ path: path + seg(name), change: 'added', detail: `property ${name} added` });
   }
   for (const name of Object.keys(x)) {
-    if (!(name in y)) out.push({ path: path + seg(name), change: 'removed', detail: `property ${name} removed` });
+    if (!Object.hasOwn(y, name)) out.push({ path: path + seg(name), change: 'removed', detail: `property ${name} removed` });
   }
   for (const name of Object.keys(x)) {
-    if (name in y) walk(out, path + seg(name), x[name], y[name]);
+    if (Object.hasOwn(y, name)) walk(out, path + seg(name), x[name], y[name]);
   }
 }
 
@@ -120,8 +124,8 @@ function walk(out, path, a, b) {
     return;
   }
   for (const kw of STRUCTURE) {
-    const x = a[kw];
-    const y = b[kw];
+    const x = own(a, kw);
+    const y = own(b, kw);
     if (same(x, y)) continue;
     const at = path + seg(kw);
     if (kw === 'type') typeLine(out, at, x, y);
@@ -134,8 +138,8 @@ function walk(out, path, a, b) {
     .filter((kw) => !STRUCTURE.includes(kw))
     .sort();
   for (const kw of rest) {
-    const x = a[kw];
-    const y = b[kw];
+    const x = own(a, kw);
+    const y = own(b, kw);
     if (same(x, y)) continue;
     if (VALUE_KEYWORDS.has(kw)) value(out, path + seg(kw), kw, x, y);
     else notCompared(out, path + seg(kw), `${kw} differs`);

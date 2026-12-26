@@ -101,6 +101,8 @@ export default {
     const addon = h('p', { class: 'addon-note', hidden: true }, ADDON_ABSENT);
     // The two versions each open comparison shows, by row key: { from, to } version keys.
     const picks = new Map();
+    // True from a press on a version picker until its change or blur: a refresh would close it.
+    let picking = false;
     const controls = h('div', { class: 'controls' }, search);
     const contractsCard = h('section', { class: 'card', 'aria-label': 'Contracts' },
       h('div', { class: 'card-head' }, h('h2', null, 'Contracts'),
@@ -148,7 +150,17 @@ export default {
       const to = byKey(pick.to, fallback.to);
       const choose = (side) => h('select', {
         'aria-label': side === 'from' ? 'Compare from' : 'Compare to',
-        on: { change: (ev) => { picks.set(rowKey, { from: from.key, to: to.key, [side]: ev.target.value }); draw(true); } },
+        on: {
+          pointerdown: () => { picking = true; },
+          keydown: (ev) => { picking = ev.key !== 'Escape'; },
+          blur: () => { picking = false; },
+          change: (ev) => {
+            picking = false;
+            ev.target.blur();
+            picks.set(rowKey, { from: from.key, to: to.key, [side]: ev.target.value });
+            draw(true);
+          },
+        },
       }, versions.map((v) => h('option', {
         value: v.key, selected: v === (side === 'from' ? from : to) ? true : null,
       }, v.label)));
@@ -159,7 +171,7 @@ export default {
         from === to
           ? h('p', { class: 'dim' }, 'Pick two different versions.')
           : h('div', { class: 'schemas' }, from.schemas.map(([label, before], n) =>
-            diffBlock(label, before, to.schemas[n][1]))));
+            diffBlock(label, before, to.schemas[n]?.[1]))));
     };
 
     /** The table of one section; `items` are `{ key, cells, detail }`. */
@@ -320,8 +332,7 @@ export default {
     };
 
     const draw = (force = false) => {
-      // A live refresh waits while the reader selects text or has a version picker open.
-      const picking = document.activeElement?.tagName === 'SELECT' && root.contains(document.activeElement);
+      // A live refresh waits while the reader selects text or is choosing in a version picker.
       if (!last || (!force && (selectionIn(contracts) || selectionIn(events) || picking))) return;
       keepScroll(root, render);
     };

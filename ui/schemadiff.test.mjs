@@ -134,3 +134,26 @@ test('diff_reports_unsupported_keywords', () => {
   assert.doesNotThrow(() => diffSchemas({ properties: 3, required: 'x', items: [1] }, { properties: null }));
   assert.equal(diffSchemas(null, { type: 'object' })[0].change, 'not-compared');
 });
+
+test('diff_reports_properties_named_like_object_members', () => {
+  const before = { type: 'object', properties: { id: { type: 'string' } } };
+  for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    const after = JSON.parse(`{"type":"object","properties":{"id":{"type":"string"},"${name}":{"type":"string"}}}`);
+    assert.deepEqual(diffSchemas(before, after), [
+      { path: `/properties/${name}`, change: 'added', detail: `property ${name} added` },
+    ], name);
+    assert.deepEqual(diffSchemas(after, before), [
+      { path: `/properties/${name}`, change: 'removed', detail: `property ${name} removed` },
+    ], name);
+  }
+});
+
+test('diff_tells_a_missing_keyword_from_a_null_one', () => {
+  assert.deepEqual(diffSchemas({ type: 'string' }, { type: 'string', default: null }), [
+    { path: '/default', change: 'added', detail: 'default null added' },
+  ]);
+  assert.deepEqual(diffSchemas({ type: 'string', default: null }, { type: 'string' }), [
+    { path: '/default', change: 'removed', detail: 'default null removed' },
+  ]);
+  assert.deepEqual(diffSchemas({ type: 'string', default: null }, { type: 'string', default: null }), []);
+});
