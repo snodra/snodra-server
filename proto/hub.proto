@@ -36,7 +36,7 @@ service Hub {
 // Callers authenticate like a hub client: when the hub enforces authentication, a call without a
 // valid credential fails with UNAUTHENTICATED. The schemas it returns are canonical: object keys
 // sorted, no insignificant whitespace. A hub whose catalogue is switched off answers List with an
-// empty list and Get with NOT_FOUND.
+// empty list, Get with NOT_FOUND, and Watch with SYNCED only.
 service Catalog {
   // Every live contract, commands and queries.
   rpc List(ListCatalogRequest) returns (ListCatalogResponse);
@@ -950,8 +950,8 @@ message CatalogEntry {
 // Request for the whole live catalogue. Carries no parameters.
 message ListCatalogRequest {}
 
-// Every live command and query contract; empty when the catalogue is switched off. Events are not
-// part of the Catalog service; the dashboard shows them.
+// Every live command and query contract; empty when the catalogue is switched off. List and Get
+// carry commands and queries only; Watch also streams the live event contracts.
 message ListCatalogResponse {
   // Every live contract, sorted by type name, then payload version, then response version.
   repeated CatalogEntry entries = 1;
