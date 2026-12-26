@@ -717,7 +717,7 @@ pub fn settings(c: &Config) -> SettingsView {
             c.edge_stats_max_edges.to_string(),
             Some(d.edge_stats_max_edges.to_string()),
             Plain,
-            "cap on (sender service, type) edges; the least recently used go first",
+            "cap on (sender service, type) edges, the least recently used going first; also caps the contracts snodra_server_catalog_requests_total exports",
         ),
         setting(
             "SNODRA_SERVER_EDGE_STATS_WINDOW",

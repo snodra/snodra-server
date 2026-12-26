@@ -53,7 +53,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::WeakSender;
 use tokio::sync::mpsc::error::{SendTimeoutError, TrySendError};
@@ -62,7 +62,7 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use crate::auth::{AuthMode, Authorizer};
-use crate::catalog::versions_label;
+use crate::catalog::{Usage, versions_label};
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::control::{Control, Timeouts};
@@ -72,7 +72,9 @@ use crate::proto::{
     RequestMode, ServerMessage, reply, server_message,
 };
 use crate::queue::{InstanceQueue, Queued, TotalBytes};
-use crate::registry::{Candidate, InstanceId, Kind, PickError, Registry, ScatterPool, Target};
+use crate::registry::{
+    Candidate, InstanceId, Kind, PickError, Picked, Registry, ScatterPool, Target,
+};
 use crate::session::{SendError, SenderInfo, Sessions};
 use crate::telemetry::{
     FlowGauges, Metrics, OTHER_TYPE, Outcome, kind_label, set_parent_from_headers,
@@ -1278,7 +1280,7 @@ impl Router {
             return;
         }
 
-        let (kind, handler) =
+        let (kind, handler, usage) =
             match self.pick_handler(ctx, sender, &type_name, versions, &req.routing_key) {
                 Ok(picked) => picked,
                 Err(e) => {
@@ -1382,6 +1384,7 @@ impl Router {
                 return;
             }
             self.metrics.request_started(kind);
+            self.count_routed(&usage);
             let router = Arc::clone(self);
             let task_id = id.clone();
             let cancel = tokio::spawn(async move {
@@ -1421,8 +1424,16 @@ impl Router {
         }
     }
 
+    /// Counts one request routed to the contract `usage` belongs to: in the catalogue (lock-free)
+    /// and in `snodra_server_catalog_requests_total`, within the edge bound.
+    fn count_routed(&self, usage: &Usage) {
+        usage.record(SystemTime::now());
+        self.metrics
+            .catalog_request(usage, self.config.edge_stats_max_edges);
+    }
+
     /// The instance a request goes to: the ring owner of a keyed command, else the best of the
-    /// owner's instances for `sender` ([`choose`]).
+    /// owner's instances for `sender` ([`choose`]), with the contract's usage counters.
     fn pick_handler(
         &self,
         ctx: &ContextId,
@@ -1430,8 +1441,12 @@ impl Router {
         type_name: &str,
         (payload_version, response_version): (u32, u32),
         routing_key: &str,
-    ) -> Result<(Kind, InstanceId), PickError> {
-        let (kind, target) = self.registry.pick_target_for(
+    ) -> Result<(Kind, InstanceId, Usage), PickError> {
+        let Picked {
+            kind,
+            target,
+            usage,
+        } = self.registry.pick_contract(
             ctx,
             type_name,
             payload_version,
@@ -1454,7 +1469,7 @@ impl Router {
                 candidates.swap_remove(i).id
             }
         };
-        Ok((kind, handler))
+        Ok((kind, handler, usage))
     }
 
     /// The `NO_HANDLER` text of a failed pick: a type with live contracts but none at the
@@ -1507,9 +1522,10 @@ impl Router {
             return;
         }
         let versions = request_versions(self.config.catalog, &req);
+        // The same request routed again: counted once, when it was first routed.
         let handler = match self.pick_handler(ctx, &sender, &req.r#type, versions, &req.routing_key)
         {
-            Ok((_, handler)) => handler,
+            Ok((_, handler, _)) => handler,
             Err(e) => {
                 let message = self.no_handler_text(ctx, &req.r#type, versions, e);
                 self.fail(&id, ErrorCode::NoHandler, message);
@@ -2099,6 +2115,7 @@ impl Router {
             kind,
             subscription,
             targets,
+            usage,
         } = match self
             .registry
             .scatter_targets_for(ctx, &type_name, versions.0, versions.1)
@@ -2162,6 +2179,8 @@ impl Router {
                 );
             }
             self.metrics.request_started(kind);
+            // One request to one contract, whatever its number of targets.
+            self.count_routed(&usage);
             let router = Arc::clone(self);
             let task_id = id.clone();
             let cancel = tokio::spawn(async move {
@@ -2533,6 +2552,7 @@ impl Router {
                 return self.reject_mode(&m, kind, ErrorCode::InvalidRequest, message);
             }
             self.metrics.request_started(kind);
+            self.count_routed(&pool.usage);
             self.metrics.stream_opened(&handler_service, &handler);
             let now = Instant::now();
             let router = Arc::clone(self);
@@ -3292,6 +3312,7 @@ impl Router {
                 }
             }
             self.metrics.request_started(kind);
+            self.count_routed(&pool.usage);
             for (_, t) in &targets {
                 self.metrics.subscription_opened(&t.service, &t.handler);
             }

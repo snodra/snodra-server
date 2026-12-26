@@ -9,13 +9,20 @@
 //! while at least one instance serves it; the last instance to leave strips it, and a stripped
 //! contract may be registered again with different content.
 //!
+//! Usage: each live contract carries a [`Usage`], the requests the router routed to it and when
+//! the last one was routed. The router counts through the handle it is given with a pick, never
+//! through the registry's lock, and the counters go with the live contract: one registered again
+//! after it was stripped starts at 0. Usage is not a catalogue change; watchers are not told.
+//!
 //! Limits: a schema document is at most [`MAX_SCHEMA_BYTES`], nested at most [`MAX_SCHEMA_DEPTH`]
 //! levels deep, and must be a JSON object. Versions are resolved before they are stored (a version
 //! of 0 reads as 1).
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -68,6 +75,122 @@ pub struct Contract {
     pub schema_override: bool,
     pub services: BTreeSet<String>,
     pub instances: BTreeSet<String>,
+    /// Requests this hub routed to the contract since it became live here.
+    pub requests_routed: u64,
+    /// When the last of them was routed (millisecond precision); `None` before the first.
+    pub last_routed_at: Option<SystemTime>,
+}
+
+impl Contract {
+    /// Whether `self` and `other` are the same catalogue entry, usage aside: what a watcher is
+    /// told about. Every field is named, so a new one has to be placed on one side or the other.
+    pub fn same_entry(&self, other: &Contract) -> bool {
+        let Contract {
+            key,
+            kind,
+            payload_schema,
+            response_schema,
+            payload_hash,
+            response_hash,
+            schema_override,
+            services,
+            instances,
+            requests_routed: _,
+            last_routed_at: _,
+        } = self;
+        *key == other.key
+            && *kind == other.kind
+            && *payload_schema == other.payload_schema
+            && *response_schema == other.response_schema
+            && *payload_hash == other.payload_hash
+            && *response_hash == other.response_hash
+            && *schema_override == other.schema_override
+            && *services == other.services
+            && *instances == other.instances
+    }
+}
+
+/// The usage counters of one live contract, shared by the registry entry and the router. Cloning
+/// shares the counters; two handles are equal when they count for the same live contract.
+#[derive(Clone)]
+pub struct Usage(Arc<UsageCounters>);
+
+struct UsageCounters {
+    key: ContractKey,
+    routed: AtomicU64,
+    /// Unix milliseconds of the last routed request; 0 before the first.
+    last_ms: AtomicI64,
+    /// Whether this contract's label set is exported in the metric, decided on its first routed
+    /// request.
+    exported: OnceLock<bool>,
+}
+
+impl Usage {
+    /// Fresh counters (0, never routed) for the live contract `key`.
+    pub fn new(key: ContractKey) -> Self {
+        Self(Arc::new(UsageCounters {
+            key,
+            routed: AtomicU64::new(0),
+            last_ms: AtomicI64::new(0),
+            exported: OnceLock::new(),
+        }))
+    }
+
+    /// The contract these counters belong to.
+    pub fn key(&self) -> &ContractKey {
+        &self.0.key
+    }
+
+    /// Counts one routed request at `now`. Lock-free.
+    pub fn record(&self, now: SystemTime) {
+        self.0.routed.fetch_add(1, Ordering::Relaxed);
+        let ms = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        self.0.last_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// `(requests routed, last routed at)`.
+    pub fn read(&self) -> (u64, Option<SystemTime>) {
+        let routed = self.0.routed.load(Ordering::Relaxed);
+        let last = self.0.last_ms.load(Ordering::Relaxed);
+        let at = u64::try_from(last)
+            .ok()
+            .filter(|&ms| ms > 0)
+            .map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+        (routed, at)
+    }
+
+    /// Whether the contract's metric label set is exported: `decide` runs once per live contract,
+    /// on its first routed request, and its answer is kept.
+    pub fn exported(&self, decide: impl FnOnce(&ContractKey) -> bool) -> bool {
+        *self.0.exported.get_or_init(|| decide(&self.0.key))
+    }
+}
+
+impl PartialEq for Usage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Usage {}
+
+impl fmt::Debug for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (routed, at) = self.read();
+        f.debug_struct("Usage")
+            .field("key", &self.0.key)
+            .field("routed", &routed)
+            .field("last_routed_at", &at)
+            .finish()
+    }
+}
+
+/// Unix milliseconds of `at`; 0 for `None`.
+pub fn unix_ms(at: Option<SystemTime>) -> i64 {
+    at.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// The identity of a live event contract: the event type and its payload version. Events have no

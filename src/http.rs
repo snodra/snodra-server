@@ -1733,6 +1733,158 @@ mod tests {
         assert_eq!(events[0]["schemaOverride"], true);
     }
 
+    /// A state whose router counts into `metrics`, with `config`, and `o-1` of `orders` serving
+    /// `orders.PlaceOrder` at `(1, 1)` and `o-2` at `(2, 1)`, both with a session and flow.
+    fn routing_state(
+        config: Config,
+        metrics: &crate::telemetry::test_support::TestMetrics,
+    ) -> (
+        HttpState,
+        Vec<tokio::sync::mpsc::Receiver<Result<crate::proto::ServerMessage, tonic::Status>>>,
+    ) {
+        use crate::catalog::ContractKey;
+        use crate::registry::{Kind, Placement, RegisteredContract, RegisteredTypes};
+        let mut s = state();
+        s.config = Arc::new(config);
+        s.router = Router::new(
+            Arc::clone(&s.registry),
+            Arc::clone(&s.sessions),
+            Arc::clone(&s.config),
+            Arc::clone(&metrics.metrics),
+        );
+        let ctx = ContextId::default();
+        let mut handlers = Vec::new();
+        for (id, payload_version) in [("o-1", 1), ("o-2", 2)] {
+            let token = s.sessions.allocate_token();
+            assert!(s.router.open_session(&ctx, id, token, "orders", 64).is_ok());
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            s.sessions
+                .insert_with_token(
+                    &ctx,
+                    id,
+                    "orders",
+                    crate::session::SessionMeta::default(),
+                    tx,
+                    CancellationToken::new(),
+                    token,
+                )
+                .unwrap();
+            s.router.start_session(&ctx, id, token);
+            let types = RegisteredTypes {
+                command_types: vec!["orders.PlaceOrder".into()],
+                contracts: vec![RegisteredContract {
+                    key: ContractKey {
+                        type_name: "orders.PlaceOrder".into(),
+                        payload_version,
+                        response_version: 1,
+                    },
+                    kind: Kind::Command,
+                    shared: false,
+                    subscription: false,
+                    payload_schema: r#"{"type":"object"}"#.into(),
+                    response_schema: r#"{"type":"object"}"#.into(),
+                    schema_override: false,
+                }],
+                ..RegisteredTypes::default()
+            };
+            s.registry
+                .register_contracts(&ctx, id, "orders", &types, Placement::default(), true)
+                .unwrap();
+            handlers.push(rx);
+        }
+        (s, handlers)
+    }
+
+    /// A command to `orders.PlaceOrder` at `(payload_version, 1)`.
+    fn place_order(id: &str, payload_version: u32) -> crate::proto::Request {
+        crate::proto::Request {
+            id: id.into(),
+            kind: crate::proto::RequestKind::Command as i32,
+            r#type: "orders.PlaceOrder".into(),
+            headers: HashMap::from([(
+                "snodra-schema-version".to_string(),
+                payload_version.to_string(),
+            )]),
+            timeout_ms: 60_000,
+            ..crate::proto::Request::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_counts_routed_requests() {
+        let metrics = crate::telemetry::test_support::test_metrics();
+        let config = Config {
+            otlp_endpoint: None,
+            ..Config::default()
+        };
+        let (s, mut handlers) = routing_state(config, &metrics);
+        let app = app(s.clone());
+        let (_, json) = get_json(&app, "/api/v1/catalog").await;
+        assert_eq!(json["entries"][0]["requestsRouted"], 0);
+        assert_eq!(json["entries"][0]["lastRoutedAt"], serde_json::Value::Null);
+
+        let ctx = ContextId::default();
+        for (id, version) in [("r1", 1), ("r2", 1), ("r3", 1), ("r4", 2)] {
+            s.router.route(&ctx, "s1", place_order(id, version));
+        }
+        for (rx, wanted) in handlers.iter_mut().zip([3, 1]) {
+            for _ in 0..wanted {
+                assert!(rx.try_recv().is_ok(), "the request reached its handler");
+            }
+        }
+
+        let (status, json) = get_json(&app, "/api/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["entries"].as_array().unwrap();
+        let usage: Vec<_> = entries
+            .iter()
+            .map(|e| (e["payloadVersion"].clone(), e["requestsRouted"].clone()))
+            .collect();
+        assert_eq!(usage, [(1.into(), 3.into()), (2.into(), 1.into())]);
+        let at = entries[0]["lastRoutedAt"]
+            .as_str()
+            .expect("an RFC 3339 time");
+        assert!(
+            at.len() == "2026-12-26T10:15:30.123Z".len()
+                && at.ends_with('Z')
+                && at.as_bytes()[10] == b'T',
+            "{at}"
+        );
+
+        let name = "snodra_server_catalog_requests_total";
+        assert_eq!(metrics.counter(name, "payload_version", "1"), Some(3));
+        assert_eq!(metrics.counter(name, "payload_version", "2"), Some(1));
+        assert_eq!(metrics.counter(name, "response_version", "1"), Some(4));
+        assert_eq!(metrics.counter(name, "type", "orders.PlaceOrder"), Some(4));
+    }
+
+    /// Past `SNODRA_SERVER_EDGE_STATS_MAX_EDGES` label sets the metric stops growing; the
+    /// catalogue still counts every routed request.
+    #[tokio::test]
+    async fn the_catalog_requests_metric_is_bounded_by_the_edge_bound() {
+        let metrics = crate::telemetry::test_support::test_metrics();
+        let config = Config {
+            otlp_endpoint: None,
+            edge_stats_max_edges: 1,
+            ..Config::default()
+        };
+        let (s, _handlers) = routing_state(config, &metrics);
+        let ctx = ContextId::default();
+        for (id, version) in [("r1", 1), ("r2", 2), ("r3", 2), ("r4", 1)] {
+            s.router.route(&ctx, "s1", place_order(id, version));
+        }
+        let name = "snodra_server_catalog_requests_total";
+        assert_eq!(metrics.counter(name, "payload_version", "1"), Some(2));
+        assert_eq!(metrics.counter(name, "payload_version", "2"), None);
+        let routed: Vec<u64> = s
+            .registry
+            .catalog()
+            .iter()
+            .map(|c| c.requests_routed)
+            .collect();
+        assert_eq!(routed, [2, 2]);
+    }
+
     #[tokio::test]
     async fn the_catalog_api_filters_by_a_dotted_type() {
         let s = state();

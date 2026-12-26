@@ -12,8 +12,9 @@ use snodra_server::config::Config;
 use snodra_server::proto::catalog_client::CatalogClient;
 use snodra_server::proto::{
     CatalogChange, CatalogChangeOp, CatalogEntry, ContractKind, ContractLifecycle, Credentials,
-    EventContract, GetCatalogRequest, ListCatalogRequest, MessageContract, Register,
-    WatchCatalogRequest, catalog_change, credentials,
+    ErrorCode, EventContract, GetCatalogRequest, ListCatalogRequest, MessageContract, Register,
+    RequestKind, RequestMode, WatchCatalogRequest, catalog_change, client_message, credentials,
+    server_message,
 };
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status, Streaming};
@@ -824,4 +825,237 @@ mod mtls {
             assert_eq!(status.code(), Code::Unauthenticated);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Usage: requests routed per live contract.
+
+/// One instance of `orders` serving `orders.PlaceOrder` at `versions` alone.
+async fn serve_place(addr: SocketAddr, versions: (u32, u32)) -> FakeClient {
+    let mut c = FakeClient::connect(addr).await;
+    let id = c.instance_id.clone();
+    let mut reg = single(&id, "orders.PlaceOrder", PLACE_PAYLOAD);
+    reg.contracts[0].payload_version = versions.0;
+    reg.contracts[0].response_version = versions.1;
+    reg.contracts[0].response_schema = PLACE_RESPONSE.to_vec();
+    c.send_raw_register(reg).await;
+    c.expect_ack().await;
+    c
+}
+
+/// Sends a command to `type_name` at `versions` (the version headers) from `sender`.
+async fn send_at(sender: &FakeClient, id: &str, type_name: &str, versions: (u32, u32)) {
+    let mut message = FakeClient::request(id, RequestKind::Command, type_name, "", 0);
+    if let Some(client_message::Message::Request(r)) = message.message.as_mut() {
+        r.headers
+            .insert("snodra-schema-version".to_string(), versions.0.to_string());
+        r.headers.insert(
+            "snodra-response-schema-version".to_string(),
+            versions.1.to_string(),
+        );
+    }
+    sender.tx.send(message).await.unwrap();
+}
+
+/// The id of the next request `handler` is handed.
+async fn handed(handler: &mut FakeClient) -> String {
+    match handler.next().await.unwrap().unwrap().message {
+        Some(server_message::Message::Request(r)) => r.id,
+        other => panic!("expected a request, got {other:?}"),
+    }
+}
+
+/// `(requests_routed, last_routed_at_ms)` of the listed contract of `type_name` at `versions`.
+async fn usage_of(
+    catalog: &mut CatalogClient<Channel>,
+    type_name: &str,
+    versions: (u32, u32),
+) -> (u64, i64) {
+    let entries = catalog
+        .list(ListCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .entries;
+    let entry = entries
+        .iter()
+        .find(|e| e.r#type == type_name && (e.payload_version, e.response_version) == versions)
+        .unwrap_or_else(|| panic!("no live contract {type_name} {versions:?}"));
+    (entry.requests_routed, entry.last_routed_at_ms)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn usage_counts_routed_requests() {
+    let addr = start_hub(Config::default()).await;
+    let mut v1 = serve_place(addr, (1, 1)).await;
+    let mut v2 = serve_place(addr, (2, 1)).await;
+    let sender = FakeClient::register(addr, "web", &[], &[]).await;
+    let mut catalog = client(addr).await;
+    assert_eq!(
+        usage_of(&mut catalog, "orders.PlaceOrder", (1, 1)).await,
+        (0, 0)
+    );
+
+    let before = now_ms();
+    for id in ["r1", "r2", "r3"] {
+        send_at(&sender, id, "orders.PlaceOrder", (1, 1)).await;
+        assert_eq!(handed(&mut v1).await, id);
+    }
+    send_at(&sender, "r4", "orders.PlaceOrder", (2, 1)).await;
+    assert_eq!(handed(&mut v2).await, "r4");
+    let after = now_ms();
+
+    let (routed, last) = usage_of(&mut catalog, "orders.PlaceOrder", (1, 1)).await;
+    assert_eq!(routed, 3);
+    assert!(
+        (before..=after).contains(&last),
+        "{before} <= {last} <= {after}"
+    );
+    let (routed, last) = usage_of(&mut catalog, "orders.PlaceOrder", (2, 1)).await;
+    assert_eq!(routed, 1);
+    assert!((before..=after).contains(&last));
+
+    let entry = catalog
+        .get(get("orders.PlaceOrder", 1, 1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(entry.requests_routed, 3);
+
+    // A watcher's snapshot carries the usage too.
+    let mut stream = catalog
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let mut seen = Vec::new();
+    loop {
+        let change = next_change(&mut stream).await.unwrap();
+        match change.subject {
+            Some(catalog_change::Subject::Entry(e)) => {
+                seen.push((e.payload_version, e.requests_routed));
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(seen, [(1, 3), (2, 1)]);
+}
+
+#[tokio::test]
+async fn usage_resets_when_contract_is_stripped() {
+    let addr = start_hub(Config::default()).await;
+    let mut v1 = serve_place(addr, (1, 1)).await;
+    let sender = FakeClient::register(addr, "web", &[], &[]).await;
+    let mut catalog = client(addr).await;
+    let mut stream = catalog
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        next_change(&mut stream).await.unwrap().op(),
+        CatalogChangeOp::Added
+    );
+    assert_eq!(
+        next_change(&mut stream).await.unwrap().op(),
+        CatalogChangeOp::Synced
+    );
+
+    for id in ["r1", "r2"] {
+        send_at(&sender, id, "orders.PlaceOrder", (1, 1)).await;
+        assert_eq!(handed(&mut v1).await, id);
+    }
+    assert_eq!(
+        usage_of(&mut catalog, "orders.PlaceOrder", (1, 1)).await.0,
+        2
+    );
+
+    // Usage is no catalogue change: the next one the watcher sees is the contract leaving.
+    drop(v1);
+    let removed = next_change(&mut stream).await.unwrap();
+    assert_eq!(
+        summary(&removed),
+        (
+            CatalogChangeOp::Removed,
+            "orders.PlaceOrder".to_string(),
+            1,
+            vec![]
+        )
+    );
+
+    // Registered again: a new live contract, its usage from 0.
+    let again = serve_place(addr, (1, 1)).await;
+    let added = next_change(&mut stream).await.unwrap();
+    assert_eq!(added.op(), CatalogChangeOp::Added);
+    let Some(catalog_change::Subject::Entry(entry)) = &added.subject else {
+        panic!("a contract, got {added:?}");
+    };
+    assert_eq!(entry.instances, [again.instance_id.as_str()]);
+    assert_eq!((entry.requests_routed, entry.last_routed_at_ms), (0, 0));
+    assert_eq!(
+        usage_of(&mut catalog, "orders.PlaceOrder", (1, 1)).await,
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn usage_counts_one_per_scatter_target_contract() {
+    let addr = start_hub(Config::default()).await;
+    let mut handlers = Vec::new();
+    for service in ["svc-a", "svc-b", "svc-b"] {
+        let mut c = FakeClient::connect(addr).await;
+        c.send_raw_register(common::with_contracts(Register {
+            shared_query_types: vec!["search.Find".to_string()],
+            ..c.register_message(service, &[], &[])
+        }))
+        .await;
+        c.expect_ack().await;
+        handlers.push(c);
+    }
+    let sender = FakeClient::register(addr, "web", &[], &[]).await;
+    let mut message = FakeClient::request("g1", RequestKind::Query, "search.Find", "", 2_000);
+    if let Some(client_message::Message::Request(r)) = message.message.as_mut() {
+        r.mode = RequestMode::ScatterGather as i32;
+    }
+    sender.tx.send(message).await.unwrap();
+    let mut targets = Vec::new();
+    for h in &mut handlers {
+        targets.push(handed(h).await);
+    }
+    targets.sort();
+    assert_eq!(targets, ["g1#0", "g1#1", "g1#2"]);
+
+    let mut catalog = client(addr).await;
+    assert_eq!(usage_of(&mut catalog, "search.Find", (1, 1)).await.0, 1);
+}
+
+#[tokio::test]
+async fn no_handler_is_not_counted() {
+    let addr = start_hub(Config::default()).await;
+    let _v1 = serve_place(addr, (1, 1)).await;
+    let mut sender = FakeClient::register(addr, "web", &[], &[]).await;
+
+    // An unserved version of a live type, then a type nobody serves.
+    send_at(&sender, "r1", "orders.PlaceOrder", (2, 1)).await;
+    send_at(&sender, "r2", "orders.Unknown", (1, 1)).await;
+    for id in ["r1", "r2"] {
+        let error = sender.expect_error().await;
+        assert_eq!(
+            (error.request_id.as_str(), error.code()),
+            (id, ErrorCode::NoHandler)
+        );
+    }
+
+    let mut catalog = client(addr).await;
+    assert_eq!(
+        usage_of(&mut catalog, "orders.PlaceOrder", (1, 1)).await,
+        (0, 0)
+    );
 }

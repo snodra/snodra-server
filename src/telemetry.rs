@@ -21,6 +21,7 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
+use crate::catalog::{ContractKey, Usage};
 use crate::config::Config;
 use crate::processors::{self, ProcessorStateName};
 use crate::registry::{Kind, RegistrySnapshot};
@@ -256,6 +257,10 @@ pub struct Metrics {
     event_browser_scanned: Histogram<u64>,
     event_tails: UpDownCounter<i64>,
     event_payload_views: Counter<u64>,
+    catalog_requests: Counter<u64>,
+    /// The contracts `snodra_server_catalog_requests_total` exports, at most the edge bound. A
+    /// contract keeps its place after it leaves (its exported series does too).
+    catalog_series: Mutex<HashSet<ContractKey>>,
     seen: Mutex<Seen>,
     _open_gauges: [ObservableGauge<i64>; 2],
 }
@@ -444,6 +449,11 @@ impl Metrics {
                 .u64_counter("snodra_server_event_payload_views_total")
                 .with_description("Event payloads served by the record detail (each also writes an audit line)")
                 .build(),
+            catalog_requests: meter
+                .u64_counter("snodra_server_catalog_requests_total")
+                .with_description("Requests routed per live contract (type, payload_version, response_version); a scatter-gather counts once per contract. At most SNODRA_SERVER_EDGE_STATS_MAX_EDGES label sets: past the bound a new contract is still counted in the catalogue but not exported")
+                .build(),
+            catalog_series: Mutex::new(HashSet::new()),
             seen: Mutex::new(Seen::default()),
             _open_gauges: open_gauges,
         })
@@ -678,6 +688,33 @@ impl Metrics {
         self.requests.add(1, &attrs);
         self.duration
             .record(duration.as_secs_f64(), &attrs[..attrs.len() - 1]);
+    }
+
+    /// One request routed to the contract `usage` counts for, exported unless `max_series` other
+    /// contracts already are. The bound is decided once per live contract, on its first request,
+    /// so the label-set lock is not taken on the request path after that.
+    pub fn catalog_request(&self, usage: &Usage, max_series: usize) {
+        let exported = usage.exported(|key| {
+            let mut series = self.catalog_series.lock().unwrap();
+            series.contains(key) || {
+                let room = series.len() < max_series;
+                if room {
+                    series.insert(key.clone());
+                }
+                room
+            }
+        });
+        if exported {
+            let key = usage.key();
+            self.catalog_requests.add(
+                1,
+                &[
+                    KeyValue::new("type", key.type_name.clone()),
+                    KeyValue::new("payload_version", key.payload_version.to_string()),
+                    KeyValue::new("response_version", key.response_version.to_string()),
+                ],
+            );
+        }
     }
 
     /// The number of targets one scatter-gather query went to.

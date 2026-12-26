@@ -15,7 +15,7 @@ use tonic::{Request, Response, Status};
 use tracing::debug;
 
 use crate::auth::{Authorizer, bearer};
-use crate::catalog::{CatalogChangeEvent, Contract, ContractKey, EventEntry, Subject};
+use crate::catalog::{CatalogChangeEvent, Contract, ContractKey, EventEntry, Subject, unix_ms};
 use crate::mtls::PeerCertificate;
 use crate::proto::catalog_server::Catalog;
 use crate::proto::{
@@ -64,8 +64,8 @@ fn entry(contract: Contract) -> CatalogEntry {
         response_schema: contract.response_schema.as_bytes().to_vec(),
         services: contract.services.into_iter().collect(),
         instances: contract.instances.into_iter().collect(),
-        requests_routed: 0,
-        last_routed_at_ms: 0,
+        requests_routed: contract.requests_routed,
+        last_routed_at_ms: unix_ms(contract.last_routed_at),
         lifecycle: ContractLifecycle::Active as i32,
         deprecation_message: String::new(),
         retire_at_ms: 0,

@@ -1,6 +1,9 @@
 //! The JSON view of the live schema catalogue behind `GET /api/v1/catalog`: every command and
 //! query contract and every event contract the connected services declared, with their canonical
-//! JSON Schemas (as JSON objects), hashes, services and instances. Never a message payload.
+//! JSON Schemas (as JSON objects), hashes, services and instances, and each contract's usage.
+//! Never a message payload.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -27,6 +30,11 @@ pub struct EntryView {
     pub schema_override: bool,
     pub services: Vec<String>,
     pub instances: Vec<String>,
+    /// Requests this hub routed to the contract since it became live here.
+    pub requests_routed: u64,
+    /// When the last of them was routed, RFC 3339 in UTC with milliseconds; `null` before the
+    /// first.
+    pub last_routed_at: Option<String>,
 }
 
 /// One event contract.
@@ -105,6 +113,26 @@ pub struct CatalogView {
     pub conflicts: Vec<ConflictView>,
 }
 
+/// `at` as RFC 3339 in UTC with milliseconds (`2026-12-26T10:15:30.123Z`); a time before the
+/// epoch reads as the epoch.
+pub fn rfc3339(at: SystemTime) -> String {
+    let ms = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()) as u64;
+    let (secs, millis) = (ms / 1000, ms % 1000);
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    let (hour, minute, second) = (rest / 3600, rest % 3600 / 60, rest % 60);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's days_from_civil, inverted).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 /// A stored schema is canonical JSON the catalogue already validated; one that somehow is not
 /// reads as `null` rather than failing the whole listing.
 fn schema(canonical: &str) -> Value {
@@ -132,6 +160,8 @@ impl CatalogView {
                 schema_override: c.schema_override,
                 services: c.services.iter().cloned().collect(),
                 instances: c.instances.iter().cloned().collect(),
+                requests_routed: c.requests_routed,
+                last_routed_at: c.last_routed_at.map(rfc3339),
             })
             .collect();
         entries.sort_by(|a, b| {
@@ -210,6 +240,8 @@ mod tests {
             schema_override: kind == ContractKind::Query,
             services: set(services),
             instances: set(&["i-2", "i-1"]),
+            requests_routed: 0,
+            last_routed_at: None,
         }
     }
 
@@ -333,6 +365,39 @@ mod tests {
         assert_eq!(
             json,
             r#"{"enabled":false,"entries":[],"events":[],"conflicts":[]}"#
+        );
+    }
+
+    #[test]
+    fn rfc3339_formats_utc_with_milliseconds() {
+        use std::time::Duration;
+        let at = |ms: u64| rfc3339(UNIX_EPOCH + Duration::from_millis(ms));
+        assert_eq!(at(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(at(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(at(1_798_280_130_123), "2026-12-26T10:15:30.123Z");
+        assert_eq!(at(4_107_542_399_999), "2100-02-28T23:59:59.999Z");
+    }
+
+    #[test]
+    fn an_entry_carries_its_usage() {
+        use std::time::Duration;
+        let mut used = contract(
+            "orders.PlaceOrder",
+            1,
+            1,
+            ContractKind::Command,
+            &["orders"],
+        );
+        used.requests_routed = 7;
+        used.last_routed_at = Some(UNIX_EPOCH + Duration::from_millis(1_798_280_130_123));
+        let unused = contract("orders.GetOrder", 1, 1, ContractKind::Query, &["orders"]);
+        let json = serde_json::to_value(CatalogView::of(&[used, unused], &[])).unwrap();
+        assert_eq!(json["entries"][0]["requestsRouted"], 0);
+        assert_eq!(json["entries"][0]["lastRoutedAt"], Value::Null);
+        assert_eq!(json["entries"][1]["requestsRouted"], 7);
+        assert_eq!(
+            json["entries"][1]["lastRoutedAt"],
+            "2026-12-26T10:15:30.123Z"
         );
     }
 }

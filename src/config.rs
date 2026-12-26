@@ -85,7 +85,8 @@ pub struct Config {
     /// `SNODRA_SERVER_GRAFANA_URL`, default none (no link).
     pub grafana_url: Option<String>,
     /// Cap on `(sender service, type)` edges kept for the dashboard graph; at the cap the least
-    /// recently used edges are dropped. `SNODRA_SERVER_EDGE_STATS_MAX_EDGES`, default 10 000.
+    /// recently used edges are dropped. Also caps the contracts `snodra_server_catalog_requests_total`
+    /// exports. `SNODRA_SERVER_EDGE_STATS_MAX_EDGES`, default 10 000.
     pub edge_stats_max_edges: usize,
     /// Sliding window of the edge statistics. `SNODRA_SERVER_EDGE_STATS_WINDOW`, default 5 minutes,
     /// at least 10 s.

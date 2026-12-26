@@ -20,12 +20,14 @@
 //!   match and load. [`Registry::pick_for`] keeps the plain round-robin choice for callers
 //!   without load information;
 //! - a scatter-gather query goes to every live instance serving the contract
-//!   ([`Registry::scatter_targets_for`]).
+//!   ([`Registry::scatter_targets_for`]);
+//! - every pick hands the router the contract's [`Usage`] counters, which it bumps once the
+//!   request is routed, without this registry's lock.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use xxhash_rust::xxh64::xxh64;
 
@@ -33,7 +35,7 @@ use crate::auth::clip;
 use tokio::sync::broadcast;
 
 use crate::catalog::{
-    CatalogChangeEvent, Contract, ContractKey, EventEntry, EventKey, Subject, WATCH_BUFFER,
+    CatalogChangeEvent, Contract, ContractKey, EventEntry, EventKey, Subject, Usage, WATCH_BUFFER,
     schema_hash,
 };
 use crate::context::ContextId;
@@ -109,6 +111,8 @@ pub struct ScatterPool {
     pub kind: Kind,
     pub subscription: bool,
     pub targets: Vec<ScatterTarget>,
+    /// The contract's usage counters, bumped once when the gather is routed.
+    pub usage: Usage,
 }
 
 /// The instances a streaming query may go to: those serving the contract, sorted by id, with the
@@ -120,6 +124,17 @@ pub struct StreamPool {
     pub subscription: bool,
     pub candidates: Vec<Candidate>,
     pub rotation: usize,
+    /// The contract's usage counters, bumped once when the stream or subscription is routed.
+    pub usage: Usage,
+}
+
+/// What [`Registry::pick_contract`] decided: the contract's kind, the target, and the contract's
+/// usage counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub kind: Kind,
+    pub target: Target,
+    pub usage: Usage,
 }
 
 /// The types one `Register` lists. `shared_query_types` are queries many services may own;
@@ -624,6 +639,8 @@ struct ContractEntry {
     /// Round-robin counter shared by the unkeyed [`Registry::pick_target_for`] and
     /// [`Registry::stream_candidates_for`] pools.
     rr: usize,
+    /// Requests routed to this live contract; created with the entry and dropped with it.
+    usage: Usage,
 }
 
 impl ContractEntry {
@@ -699,7 +716,9 @@ impl Inner {
             match (was, now) {
                 (None, Some(now)) => Some(CatalogChangeEvent::Added(now)),
                 (Some(was), None) => Some(CatalogChangeEvent::Removed(removed(was))),
-                (Some(was), Some(now)) if was != now => Some(CatalogChangeEvent::Changed(now)),
+                (Some(was), Some(now)) if !same_subject(&was, &now) => {
+                    Some(CatalogChangeEvent::Changed(now))
+                }
                 _ => None,
             }
         }
@@ -1188,7 +1207,7 @@ impl Registry {
             let entry = inner
                 .contracts
                 .entry(key.clone())
-                .or_insert_with(|| ContractEntry {
+                .or_insert_with_key(|key| ContractEntry {
                     kind,
                     shared,
                     subscription,
@@ -1198,6 +1217,7 @@ impl Registry {
                     instances: BTreeMap::new(),
                     ring: Ring::default(),
                     rr: 0,
+                    usage: Usage::new(key.clone()),
                 });
             entry
                 .instances
@@ -1324,6 +1344,26 @@ impl Registry {
         response_version: u32,
         routing_key: &str,
     ) -> Result<(Kind, Target), PickError> {
+        let picked = self.pick_contract(
+            ctx,
+            type_name,
+            payload_version,
+            response_version,
+            routing_key,
+        )?;
+        Ok((picked.kind, picked.target))
+    }
+
+    /// [`Registry::pick_target_for`] with the contract's usage counters, which the router bumps
+    /// once the request is routed.
+    pub fn pick_contract(
+        &self,
+        ctx: &ContextId,
+        type_name: &str,
+        payload_version: u32,
+        response_version: u32,
+        routing_key: &str,
+    ) -> Result<Picked, PickError> {
         check_context(ctx);
         let key = ContractKey {
             type_name: type_name.to_string(),
@@ -1338,24 +1378,45 @@ impl Registry {
         } = &mut *inner;
         let contract = contracts.get_mut(&key).ok_or(PickError::UnknownType)?;
         let kind = contract.kind;
+        let usage = contract.usage.clone();
         if !contract.shared && kind == Kind::Command && !routing_key.is_empty() {
             let service = contract.first_service();
             let id = ring_instance(&service, routing_key, &contract.ring)
                 .ok_or(PickError::UnknownType)?;
-            return Ok((kind, Target::Keyed(id)));
+            return Ok(Picked {
+                kind,
+                target: Target::Keyed(id),
+                usage,
+            });
         }
         let candidates = contract_candidates(contract, instances);
         if candidates.is_empty() {
             return Err(PickError::UnknownType);
         }
         let (candidates, rotation) = candidates_pool(candidates, &mut contract.rr);
-        Ok((
+        Ok(Picked {
             kind,
-            Target::Candidates {
+            target: Target::Candidates {
                 candidates,
                 rotation,
             },
-        ))
+            usage,
+        })
+    }
+
+    /// Counts one request routed to the live contract `key` at `now`; nothing when it is not
+    /// live. Takes the lock: the router counts through the [`Usage`] of its pick instead.
+    pub fn record_routed(&self, key: &ContractKey, now: SystemTime) {
+        let usage = self
+            .inner
+            .lock()
+            .unwrap()
+            .contracts
+            .get(key)
+            .map(|c| c.usage.clone());
+        if let Some(usage) = usage {
+            usage.record(now);
+        }
     }
 
     /// Every live instance serving the `(type, payload_version, response_version)` contract,
@@ -1392,6 +1453,7 @@ impl Registry {
             kind: contract.kind,
             subscription: contract.subscription,
             targets,
+            usage: contract.usage.clone(),
         })
     }
 
@@ -1428,6 +1490,7 @@ impl Registry {
             subscription: contract.subscription,
             candidates,
             rotation,
+            usage: contract.usage.clone(),
         })
     }
 
@@ -1703,8 +1766,18 @@ impl Registry {
     }
 }
 
+/// Whether two snapshots of one subject are the same catalogue entry (a contract's usage is not
+/// a change).
+fn same_subject(was: &Subject, now: &Subject) -> bool {
+    match (was, now) {
+        (Subject::Contract(was), Subject::Contract(now)) => was.same_entry(now),
+        (was, now) => was == now,
+    }
+}
+
 /// A copy of the contract `c` under `key`, its hashes left empty.
 fn snapshot_of(key: &ContractKey, c: &ContractEntry) -> Contract {
+    let (requests_routed, last_routed_at) = c.usage.read();
     Contract {
         key: key.clone(),
         kind: match c.kind {
@@ -1718,6 +1791,8 @@ fn snapshot_of(key: &ContractKey, c: &ContractEntry) -> Contract {
         schema_override: c.schema_override,
         services: c.instances.values().cloned().collect(),
         instances: c.instances.keys().cloned().collect(),
+        requests_routed,
+        last_routed_at,
     }
 }
 
@@ -3644,6 +3719,43 @@ mod tests {
             ..RegisteredTypes::default()
         };
         r.register_contracts(&D, id, service, &types, Placement::default(), true)
+    }
+
+    /// Usage is counted per live contract (by key, or through the pick's handle), is never a
+    /// catalogue change, and goes with the contract: registered again, it starts at 0.
+    #[test]
+    fn usage_is_per_live_contract_and_not_a_change() {
+        let r = reg();
+        r.register(&D, "a", "orders", &s(&["t.Cmd"]), &[]).unwrap();
+        let key = ContractKey {
+            type_name: "t.Cmd".into(),
+            payload_version: 1,
+            response_version: 1,
+        };
+        let (_, mut changes) = r.watch_catalog();
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(1_000);
+        r.record_routed(&key, at);
+        let picked = r.pick_contract(&D, "t.Cmd", 1, 1, "").unwrap();
+        picked.usage.record(at + Duration::from_millis(5));
+        let contract = r.contract(&key).unwrap();
+        assert_eq!(contract.requests_routed, 2);
+        assert_eq!(contract.last_routed_at, Some(at + Duration::from_millis(5)));
+        // A second instance is a change; the usage alone was not.
+        r.register(&D, "b", "orders", &s(&["t.Cmd"]), &[]).unwrap();
+        assert!(matches!(
+            changes.try_recv(),
+            Ok(CatalogChangeEvent::Changed(_))
+        ));
+        assert!(changes.try_recv().is_err());
+
+        r.unregister(&D, "a", Instant::now());
+        r.unregister(&D, "b", Instant::now());
+        // A handle kept past the strip counts for a contract that is gone.
+        picked.usage.record(at);
+        r.record_routed(&key, at);
+        r.register(&D, "c", "orders", &s(&["t.Cmd"]), &[]).unwrap();
+        let again = r.contract(&key).unwrap();
+        assert_eq!((again.requests_routed, again.last_routed_at), (0, None));
     }
 
     #[test]
