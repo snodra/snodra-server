@@ -42,6 +42,11 @@ service Catalog {
   rpc List(ListCatalogRequest) returns (ListCatalogResponse);
   // One live contract, matched by type and versions; NOT_FOUND when no instance serves it.
   rpc Get(GetCatalogRequest) returns (CatalogEntry);
+  // The live catalogue, then every change: first one ADDED per live contract and per live event
+  // contract, then SYNCED, then one message per change. A watcher more than 1024 changes behind is
+  // closed with RESOURCE_EXHAUSTED and should watch again. A hub with the catalogue off sends SYNCED
+  // and nothing else. Same authentication as List.
+  rpc Watch(WatchCatalogRequest) returns (stream CatalogChange);
 }
 
 // Everything a service instance can send to the hub.
@@ -94,6 +99,8 @@ message ServerMessage {
     // Processor control: the hub asks this instance to act on one of its event
     // processors; exactly one ClientMessage.control_reply answers it.
     ControlRequest control = 10;
+    // Something about a contract this instance uses (see Notice). Informational.
+    Notice notice = 11;
   }
 }
 
@@ -929,6 +936,15 @@ message CatalogEntry {
   repeated string services = 7;
   // Every instance serving this contract, sorted.
   repeated string instances = 8;
+  // Requests routed by this hub since the contract became live here.
+  uint64 requests_routed = 9;
+  // Unix ms of the last one; 0 when none.
+  int64 last_routed_at_ms = 10;
+  // From the snodra-catalog add-on; ACTIVE without it.
+  ContractLifecycle lifecycle = 11;
+  string deprecation_message = 12;
+  // 0: no retirement date.
+  int64 retire_at_ms = 13;
 }
 
 // Request for the whole live catalogue. Carries no parameters.
@@ -949,4 +965,74 @@ message GetCatalogRequest {
   uint32 payload_version = 2;
   // The response version to match; 0 (unset) reads as 1.
   uint32 response_version = 3;
+}
+
+// Request for the live catalogue and its changes. Carries no parameters.
+message WatchCatalogRequest {}
+
+enum CatalogChangeOp {
+  CATALOG_CHANGE_OP_UNSPECIFIED = 0;
+  CATALOG_CHANGE_OP_ADDED = 1;
+  // The last instance serving it left.
+  CATALOG_CHANGE_OP_REMOVED = 2;
+  // Services, instances or lifecycle changed.
+  CATALOG_CHANGE_OP_CHANGED = 3;
+  // The initial snapshot is complete; no subject.
+  CATALOG_CHANGE_OP_SYNCED = 4;
+}
+
+// One message of Catalog.Watch: a contract or an event contract that was added, removed or
+// changed, or the SYNCED marker.
+message CatalogChange {
+  CatalogChangeOp op = 1;
+  oneof subject {
+    CatalogEntry entry = 2;
+    EventCatalogEntry event = 3;
+  }
+}
+
+// One live event contract, as the catalogue shows it.
+message EventCatalogEntry {
+  // Fully qualified event type name.
+  string type = 1;
+  uint32 payload_version = 2;
+  // JSON Schema of the event payload, UTF-8.
+  bytes payload_schema = 3;
+  // Consuming services, sorted.
+  repeated string services = 4;
+  // Sorted.
+  repeated string instances = 5;
+  ContractLifecycle lifecycle = 6;
+  string deprecation_message = 7;
+  // 0: no retirement date.
+  int64 retire_at_ms = 8;
+}
+
+enum ContractLifecycle {
+  CONTRACT_LIFECYCLE_ACTIVE = 0;
+  CONTRACT_LIFECYCLE_DEPRECATED = 1;
+  CONTRACT_LIFECYCLE_RETIRED = 2;
+}
+
+enum NoticeKind {
+  NOTICE_KIND_UNSPECIFIED = 0;
+  // A contract this instance sends or serves is deprecated.
+  NOTICE_KIND_DEPRECATED = 1;
+  // A contract this instance registered breaks its type's compatibility policy.
+  NOTICE_KIND_INCOMPATIBLE = 2;
+}
+
+// The hub tells the instance something about a contract it uses. Informational: the instance logs
+// it, counts it and keeps working. The hub sends one at most once per contract per session per hour.
+message Notice {
+  NoticeKind kind = 1;
+  string type = 2;
+  uint32 payload_version = 3;
+  // 0 for an event contract.
+  uint32 response_version = 4;
+  bool event = 5;
+  // Human-readable, at most 1024 bytes.
+  string message = 6;
+  // 0: none.
+  int64 retire_at_ms = 7;
 }

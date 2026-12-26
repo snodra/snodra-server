@@ -1,20 +1,22 @@
-//! The `Catalog` gRPC service (List and Get) against an in-process hub: contracts registered
-//! through the real `Register` path, read back over tonic.
+//! The `Catalog` gRPC service (List, Get and Watch) against an in-process hub: contracts
+//! registered through the real `Register` path, read back over tonic.
 
 mod common;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use common::{FakeClient, TempDir, acl_entry, auth_config, start_hub};
 use snodra_server::auth::AuthMode;
 use snodra_server::config::Config;
 use snodra_server::proto::catalog_client::CatalogClient;
 use snodra_server::proto::{
-    CatalogEntry, ContractKind, Credentials, GetCatalogRequest, ListCatalogRequest,
-    MessageContract, Register, credentials,
+    CatalogChange, CatalogChangeOp, CatalogEntry, ContractKind, ContractLifecycle, Credentials,
+    EventContract, GetCatalogRequest, ListCatalogRequest, MessageContract, Register,
+    WatchCatalogRequest, catalog_change, credentials,
 };
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Request};
+use tonic::{Code, Request, Status, Streaming};
 
 const PLACE_PAYLOAD: &[u8] = br#"{"properties":{"id":{"type":"string"}},"type":"object"}"#;
 const PLACE_RESPONSE: &[u8] = br#"{"type":"object"}"#;
@@ -351,6 +353,373 @@ async fn permissive_serves_an_unauthenticated_catalog_call() {
         .entries;
     assert_eq!(entries.len(), 2);
     assert!(catalog.get(get("orders.GetOrder", 2, 1)).await.is_ok());
+}
+
+/// The next message of a `Watch` stream (3 s at most): a change, or the status that ended it.
+async fn next_change(stream: &mut Streaming<CatalogChange>) -> Result<CatalogChange, Status> {
+    tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("a watch message within 3 s")
+        .map(|m| m.expect("the watch stream is still open"))
+}
+
+/// The op and the subject's type, versions and instances of a change.
+fn summary(change: &CatalogChange) -> (CatalogChangeOp, String, u32, Vec<String>) {
+    let op = change.op();
+    match &change.subject {
+        Some(catalog_change::Subject::Entry(e)) => {
+            (op, e.r#type.clone(), e.payload_version, e.instances.clone())
+        }
+        Some(catalog_change::Subject::Event(e)) => {
+            (op, e.r#type.clone(), e.payload_version, e.instances.clone())
+        }
+        None => (op, String::new(), 0, vec![]),
+    }
+}
+
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn watch_sends_snapshot_then_synced() {
+    let addr = start_hub(Config::default()).await;
+    let mut orders = FakeClient::connect(addr).await;
+    let id = orders.instance_id.clone();
+    let mut reg = register(&id, None);
+    reg.event_contracts = vec![EventContract {
+        r#type: "orders.OrderPlaced".to_string(),
+        payload_version: 3,
+        payload_schema: PLACE_RESPONSE.to_vec(),
+        schema_override: false,
+    }];
+    orders.send_raw_register(reg).await;
+    orders.expect_ack().await;
+
+    let mut stream = client(addr)
+        .await
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+
+    let first = next_change(&mut stream).await.unwrap();
+    assert_eq!(first.op(), CatalogChangeOp::Added);
+    let Some(catalog_change::Subject::Entry(entry)) = &first.subject else {
+        panic!("a contract first, got {first:?}");
+    };
+    assert_get_order(entry, &id);
+    assert_eq!(entry.lifecycle(), ContractLifecycle::Active);
+    assert_eq!(
+        (
+            entry.requests_routed,
+            entry.last_routed_at_ms,
+            entry.retire_at_ms
+        ),
+        (0, 0, 0)
+    );
+    assert!(entry.deprecation_message.is_empty());
+
+    let second = next_change(&mut stream).await.unwrap();
+    assert_eq!(
+        summary(&second),
+        (
+            CatalogChangeOp::Added,
+            "orders.PlaceOrder".to_string(),
+            1,
+            vec![id.clone()]
+        )
+    );
+
+    let third = next_change(&mut stream).await.unwrap();
+    assert_eq!(third.op(), CatalogChangeOp::Added);
+    let Some(catalog_change::Subject::Event(event)) = &third.subject else {
+        panic!("the event contract third, got {third:?}");
+    };
+    assert_eq!(event.r#type, "orders.OrderPlaced");
+    assert_eq!(event.payload_version, 3);
+    assert_eq!(event.payload_schema, PLACE_RESPONSE);
+    assert_eq!(event.services, ["orders"]);
+    assert_eq!(event.instances, [id.as_str()]);
+    assert_eq!(event.lifecycle(), ContractLifecycle::Active);
+
+    let synced = next_change(&mut stream).await.unwrap();
+    assert_eq!(synced.op(), CatalogChangeOp::Synced);
+    assert!(synced.subject.is_none());
+}
+
+#[tokio::test]
+async fn watch_reports_added_changed_removed() {
+    let addr = start_hub(Config::default()).await;
+    let first = serve_orders(addr, None).await;
+    let mut stream = client(addr)
+        .await
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    for _ in 0..2 {
+        assert_eq!(
+            next_change(&mut stream).await.unwrap().op(),
+            CatalogChangeOp::Added
+        );
+    }
+    assert_eq!(
+        next_change(&mut stream).await.unwrap().op(),
+        CatalogChangeOp::Synced
+    );
+
+    // A second instance of both live contracts: each is CHANGED, served by two instances.
+    let second = serve_orders(addr, None).await;
+    let both = sorted(&[&first.instance_id, &second.instance_id]);
+    for (type_name, version) in [("orders.GetOrder", 2), ("orders.PlaceOrder", 1)] {
+        assert_eq!(
+            summary(&next_change(&mut stream).await.unwrap()),
+            (
+                CatalogChangeOp::Changed,
+                type_name.to_string(),
+                version,
+                both.clone()
+            )
+        );
+    }
+
+    // The first leaves: CHANGED, served by the second alone.
+    let second_id = second.instance_id.clone();
+    drop(first);
+    for (type_name, version) in [("orders.GetOrder", 2), ("orders.PlaceOrder", 1)] {
+        assert_eq!(
+            summary(&next_change(&mut stream).await.unwrap()),
+            (
+                CatalogChangeOp::Changed,
+                type_name.to_string(),
+                version,
+                vec![second_id.clone()]
+            )
+        );
+    }
+
+    // The last one leaves: REMOVED.
+    drop(second);
+    for (type_name, version) in [("orders.GetOrder", 2), ("orders.PlaceOrder", 1)] {
+        let (op, t, v, _) = summary(&next_change(&mut stream).await.unwrap());
+        assert_eq!(
+            (op, t.as_str(), v),
+            (CatalogChangeOp::Removed, type_name, version)
+        );
+    }
+
+    // A new contract: ADDED.
+    let mut billing = FakeClient::connect(addr).await;
+    let billing_id = billing.instance_id.clone();
+    billing
+        .send_raw_register(Register {
+            instance_id: billing_id.clone(),
+            service_name: "billing".to_string(),
+            command_types: vec!["billing.Charge".to_string()],
+            contracts: vec![contract(
+                "billing.Charge",
+                ContractKind::Command,
+                (1, 1),
+                PLACE_PAYLOAD,
+                PLACE_RESPONSE,
+            )],
+            initial_permits: common::PERMITS,
+            client_version: "fake-client/1.0".into(),
+            ..Register::default()
+        })
+        .await;
+    billing.expect_ack().await;
+    assert_eq!(
+        summary(&next_change(&mut stream).await.unwrap()),
+        (
+            CatalogChangeOp::Added,
+            "billing.Charge".to_string(),
+            1,
+            vec![billing_id]
+        )
+    );
+}
+
+#[tokio::test]
+async fn watch_with_catalogue_off_sends_only_synced() {
+    let addr = start_hub(Config {
+        catalog: false,
+        ..Config::default()
+    })
+    .await;
+    let _orders = serve_orders(addr, None).await;
+    let mut stream = client(addr)
+        .await
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+
+    let synced = next_change(&mut stream).await.unwrap();
+    assert_eq!(synced.op(), CatalogChangeOp::Synced);
+    assert!(synced.subject.is_none());
+    // Nothing else, and the stream stays open (a new instance changes nothing visible).
+    let _more = serve_orders(addr, None).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), stream.message())
+            .await
+            .is_err(),
+        "nothing after SYNCED"
+    );
+}
+
+#[tokio::test]
+async fn watch_requires_authentication_like_list() {
+    let (addr, _dir) = auth_hub(AuthMode::Enforce).await;
+    let _orders = serve_orders(addr, Some("tok-orders")).await;
+    let mut catalog = client(addr).await;
+
+    let status = catalog.watch(WatchCatalogRequest {}).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unauthenticated);
+    let status = catalog
+        .watch(with_token(WatchCatalogRequest {}, "not-a-token"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unauthenticated);
+
+    let mut stream = catalog
+        .watch(with_token(WatchCatalogRequest {}, "tok-orders"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        next_change(&mut stream).await.unwrap().op(),
+        CatalogChangeOp::Added
+    );
+}
+
+/// A schema of about `size` bytes: an object with one long description.
+fn big_schema(size: usize) -> Vec<u8> {
+    format!(
+        r#"{{"description":"{}","type":"object"}}"#,
+        "x".repeat(size)
+    )
+    .into_bytes()
+}
+
+fn single(instance_id: &str, type_name: &str, schema: &[u8]) -> Register {
+    Register {
+        instance_id: instance_id.to_string(),
+        service_name: "orders".to_string(),
+        command_types: vec![type_name.to_string()],
+        contracts: vec![contract(
+            type_name,
+            ContractKind::Command,
+            (1, 1),
+            schema,
+            schema,
+        )],
+        initial_permits: common::PERMITS,
+        client_version: "fake-client/1.0".into(),
+        ..Register::default()
+    }
+}
+
+#[tokio::test]
+async fn watch_lagging_watcher_is_closed() {
+    let addr = start_hub(Config::default()).await;
+    let big = big_schema(16 * 1024);
+    let small = PLACE_RESPONSE;
+
+    // A serves orders.Big for the whole test; B moves between orders.Big and orders.Small.
+    let mut a = FakeClient::connect(addr).await;
+    let a_id = a.instance_id.clone();
+    a.send_raw_register(single(&a_id, "orders.Big", &big)).await;
+    a.expect_ack().await;
+    let mut b = FakeClient::connect(addr).await;
+    let b_id = b.instance_id.clone();
+    b.send_raw_register(single(&b_id, "orders.Small", small))
+        .await;
+    b.expect_ack().await;
+
+    // Small HTTP/2 windows: a watcher that does not read stops the hub's sends almost at once,
+    // so the changes pile up in the hub's watch buffer.
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535)
+        .connect()
+        .await
+        .unwrap();
+    let mut stream = CatalogClient::new(channel)
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+
+    // 550 moves of B, two changes each (orders.Big CHANGED, orders.Small ADDED or REMOVED): 1100
+    // changes, the watcher reading none of them.
+    for i in 0..550 {
+        let reg = if i % 2 == 0 {
+            single(&b_id, "orders.Big", &big)
+        } else {
+            single(&b_id, "orders.Small", small)
+        };
+        b.send_raw_register(reg).await;
+        b.expect_ack().await;
+    }
+
+    let mut read = 0;
+    let status = loop {
+        match next_change(&mut stream).await {
+            Ok(_) => read += 1,
+            Err(status) => break status,
+        }
+        assert!(read < 1100, "the lagging watcher was never closed");
+    };
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    assert_eq!(status.message(), "catalog watcher fell behind; watch again");
+    // The stream ends after the status.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stream.message())
+            .await
+            .map(|m| matches!(m, Ok(None) | Err(_)))
+            .unwrap_or(false)
+    );
+}
+
+#[tokio::test]
+async fn watch_ends_when_the_hub_shuts_down() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(snodra_server::serve_with_shutdown(
+        Config::default(),
+        listener,
+        None,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    let mut stream = client(addr)
+        .await
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        next_change(&mut stream).await.unwrap().op(),
+        CatalogChangeOp::Synced
+    );
+
+    stop_tx.send(()).unwrap();
+    let status = next_change(&mut stream).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(status.message(), "hub shutting down");
+    // Well before the drain bound: the open watch was closed, not waited on.
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("serve returned")
+        .unwrap()
+        .unwrap();
 }
 
 mod mtls {

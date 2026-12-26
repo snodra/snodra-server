@@ -281,6 +281,7 @@ pub async fn serve_with_shutdown(
         registry: Arc::clone(&registry),
         auth: Arc::clone(&auth),
         enabled: config.catalog,
+        stopping: stopping.clone(),
     };
 
     let hub = HubService {

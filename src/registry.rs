@@ -30,7 +30,12 @@ use std::time::{Duration, Instant};
 use xxhash_rust::xxh64::xxh64;
 
 use crate::auth::clip;
-use crate::catalog::{Contract, ContractKey, EventEntry, EventKey, schema_hash};
+use tokio::sync::broadcast;
+
+use crate::catalog::{
+    CatalogChangeEvent, Contract, ContractKey, EventEntry, EventKey, Subject, WATCH_BUFFER,
+    schema_hash,
+};
 use crate::context::ContextId;
 use crate::proto::ContractKind;
 
@@ -655,7 +660,94 @@ struct Inner {
     conflicts: VecDeque<SchemaConflict>,
 }
 
+/// The contracts and event contracts a mutation may touch, as they were before it: `None` for one
+/// that was not live. Compared with the state after the mutation to tell watchers what changed.
+struct Before {
+    contracts: Vec<(ContractKey, Option<Contract>)>,
+    events: Vec<(EventKey, Option<EventEntry>)>,
+}
+
 impl Inner {
+    /// The current state of `contracts` and `events`, in key order.
+    fn before(&self, contracts: BTreeSet<ContractKey>, events: BTreeSet<EventKey>) -> Before {
+        Before {
+            contracts: contracts
+                .into_iter()
+                .map(|key| {
+                    let live = self.contracts.get(&key).map(|c| snapshot_of(&key, c));
+                    (key, live)
+                })
+                .collect(),
+            events: events
+                .into_iter()
+                .map(|key| {
+                    let live = self.events.get(&key).map(|e| event_snapshot(&key, e));
+                    (key, live)
+                })
+                .collect(),
+        }
+    }
+
+    /// What changed since `before`: contracts first, then event contracts, each in key order. A
+    /// stripped one is reported as it was, without services and instances.
+    fn changes_since(&self, before: Before) -> Vec<CatalogChangeEvent> {
+        fn diff(
+            was: Option<Subject>,
+            now: Option<Subject>,
+            removed: impl FnOnce(Subject) -> Subject,
+        ) -> Option<CatalogChangeEvent> {
+            match (was, now) {
+                (None, Some(now)) => Some(CatalogChangeEvent::Added(now)),
+                (Some(was), None) => Some(CatalogChangeEvent::Removed(removed(was))),
+                (Some(was), Some(now)) if was != now => Some(CatalogChangeEvent::Changed(now)),
+                _ => None,
+            }
+        }
+        let contracts = before.contracts.into_iter().filter_map(|(key, was)| {
+            let now = self.contracts.get(&key).map(|c| snapshot_of(&key, c));
+            diff(
+                was.map(Subject::Contract),
+                now.map(Subject::Contract),
+                |was| match was {
+                    Subject::Contract(mut c) => {
+                        c.services.clear();
+                        c.instances.clear();
+                        Subject::Contract(c)
+                    }
+                    other => other,
+                },
+            )
+        });
+        let events = before.events.into_iter().filter_map(|(key, was)| {
+            let now = self.events.get(&key).map(|e| event_snapshot(&key, e));
+            diff(
+                was.map(Subject::Event),
+                now.map(Subject::Event),
+                |was| match was {
+                    Subject::Event(mut e) => {
+                        e.services.clear();
+                        e.instances.clear();
+                        Subject::Event(e)
+                    }
+                    other => other,
+                },
+            )
+        });
+        contracts.chain(events).collect()
+    }
+
+    /// The contracts and event contracts `instance_id` serves or consumes now.
+    fn keys_of(&self, instance_id: &str) -> (BTreeSet<ContractKey>, BTreeSet<EventKey>) {
+        self.instances
+            .get(instance_id)
+            .map_or_else(Default::default, |e| {
+                (
+                    e.contracts.iter().cloned().collect(),
+                    e.events.iter().cloned().collect(),
+                )
+            })
+    }
+
     fn record_conflict(&mut self, mut conflict: SchemaConflict) {
         match &mut conflict.contract {
             ConflictingContract::Message(k) => k.type_name = clip(&k.type_name),
@@ -725,6 +817,10 @@ impl Inner {
 pub struct Registry {
     owner_grace: Duration,
     inner: Mutex<Inner>,
+    /// Catalogue changes, sent under the `inner` lock by the mutation that made them, so a
+    /// watcher subscribed under the same lock ([`Registry::watch_catalog`]) misses none and sees
+    /// none twice. A send never waits: a watcher [`WATCH_BUFFER`] changes behind lags.
+    changes: broadcast::Sender<CatalogChangeEvent>,
 }
 
 fn check_context(ctx: &ContextId) {
@@ -739,7 +835,32 @@ impl Registry {
         Self {
             owner_grace,
             inner: Mutex::new(Inner::default()),
+            changes: broadcast::channel(WATCH_BUFFER).0,
         }
+    }
+
+    /// Sends `changes` to the watchers; the caller holds the `inner` lock.
+    fn publish(&self, changes: Vec<CatalogChangeEvent>) {
+        for change in changes {
+            // An error means no watcher, which is fine.
+            let _ = self.changes.send(change);
+        }
+    }
+
+    /// The live catalogue (every contract, then every event contract, in key order, hashes
+    /// empty) and a receiver of every change after it, both taken under one lock.
+    pub fn watch_catalog(&self) -> (Vec<Subject>, broadcast::Receiver<CatalogChangeEvent>) {
+        let inner = self.inner.lock().unwrap();
+        let contracts = inner
+            .contracts
+            .iter()
+            .map(|(key, c)| Subject::Contract(snapshot_of(key, c)));
+        let events = inner
+            .events
+            .iter()
+            .map(|(key, e)| Subject::Event(event_snapshot(key, e)));
+        let snapshot = contracts.chain(events).collect();
+        (snapshot, self.changes.subscribe())
     }
 
     /// [`Registry::register_with`] with the default placement (load factor 100, no tags). A test
@@ -1025,6 +1146,16 @@ impl Registry {
             events.push((key, Arc::clone(&e.payload_schema), e.schema_override));
         }
 
+        // What watchers are told is the difference over every contract and event contract this
+        // registration touches: the ones the instance served before and the ones it serves now.
+        let watched = self.changes.receiver_count() > 0;
+        let before = watched.then(|| {
+            let (mut contract_keys, mut event_keys) = inner.keys_of(instance_id);
+            contract_keys.extend(contracts.iter().map(|c| c.key.clone()));
+            event_keys.extend(events.iter().map(|(key, _, _)| key.clone()));
+            inner.before(contract_keys, event_keys)
+        });
+
         let now = Instant::now();
         inner.remove_instance(instance_id, now);
 
@@ -1114,13 +1245,27 @@ impl Registry {
                 placement,
             },
         );
+        if let Some(before) = before {
+            let changes = inner.changes_since(before);
+            self.publish(changes);
+        }
         Ok(())
     }
 
     /// Returns the service name the instance belonged to, if it was registered.
     pub fn unregister(&self, ctx: &ContextId, instance_id: &str, now: Instant) -> Option<String> {
         check_context(ctx);
-        self.inner.lock().unwrap().remove_instance(instance_id, now)
+        let mut inner = self.inner.lock().unwrap();
+        let before = (self.changes.receiver_count() > 0).then(|| {
+            let (contracts, events) = inner.keys_of(instance_id);
+            inner.before(contracts, events)
+        });
+        let service = inner.remove_instance(instance_id, now);
+        if let Some(before) = before {
+            let changes = inner.changes_since(before);
+            self.publish(changes);
+        }
+        service
     }
 
     /// The plain contract-aware choice: the ring for keyed commands, else round-robin over the

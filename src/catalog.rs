@@ -101,6 +101,26 @@ pub struct EventEntry {
     pub instances: BTreeSet<String>,
 }
 
+/// How many catalogue changes a watcher may fall behind before it is closed.
+pub const WATCH_BUFFER: usize = 1024;
+
+/// What a catalogue change is about: a command or query contract, or an event contract. The
+/// snapshot carries no hashes (empty strings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    Contract(Contract),
+    Event(EventEntry),
+}
+
+/// One change of the live catalogue, as the registry publishes it to watchers. `Removed` carries
+/// the contract as it was, with no service and no instance left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogChangeEvent {
+    Added(Subject),
+    Removed(Subject),
+    Changed(Subject),
+}
+
 /// Why a schema document was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogError {
