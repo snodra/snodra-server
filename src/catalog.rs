@@ -84,6 +84,8 @@ pub struct Contract {
 impl Contract {
     /// Whether `self` and `other` are the same catalogue entry, usage aside: what a watcher is
     /// told about. Every field is named, so a new one has to be placed on one side or the other.
+    /// The derived `PartialEq` compares the usage too, so change detection must use this, never
+    /// `==`.
     pub fn same_entry(&self, other: &Contract) -> bool {
         let Contract {
             key,
@@ -144,10 +146,9 @@ impl Usage {
     /// Counts one routed request at `now`. Lock-free.
     pub fn record(&self, now: SystemTime) {
         self.0.routed.fetch_add(1, Ordering::Relaxed);
-        let ms = now
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        self.0.last_ms.fetch_max(ms, Ordering::Relaxed);
+        self.0
+            .last_ms
+            .fetch_max(unix_ms(Some(now)), Ordering::Relaxed);
     }
 
     /// `(requests routed, last routed at)`.
