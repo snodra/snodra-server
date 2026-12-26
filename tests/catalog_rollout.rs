@@ -422,7 +422,7 @@ async fn with_the_catalogue_off_contracts_and_version_headers_are_ignored() {
     assert_eq!(status, 200);
     assert_eq!(
         body,
-        serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": []})
+        serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0}})
     );
     let (status, body) = json(http, &format!("/api/v1/catalog/{TYPE}")).await;
     assert_eq!(status, 404);

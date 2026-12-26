@@ -617,3 +617,30 @@ table.data.catalog { min-width: 760px; }
 .schema { min-width: 0; }
 .schema-head { margin-bottom: 4px; font-size: 12.5px; }
 .schema-head code { color: var(--ink-2); }
+.addon-note {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--ink-2);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+.compare .controls { margin-bottom: 8px; }
+ul.diff { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
+.diff-line {
+  display: grid;
+  grid-template-columns: 1.5ch 10ch minmax(0, auto) minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  padding: 2px 6px;
+  border-left: 3px solid var(--hairline);
+}
+.diff-line + .diff-line { margin-top: 2px; }
+.diff-line code, .diff-line span { overflow-wrap: anywhere; min-width: 0; }
+.diff-sign { font-family: var(--mono); font-weight: 600; }
+.diff-change { color: var(--ink-2); }
+.diff-line.added { border-left-color: var(--good); }
+.diff-line.removed { border-left-color: var(--crit); background: var(--crit-wash); }
+.diff-line.changed { border-left-color: var(--warn); background: var(--warn-wash); }
+.diff-line.not-compared { border-left-style: dashed; color: var(--ink-2); }

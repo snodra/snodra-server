@@ -101,6 +101,26 @@ impl ConflictView {
     }
 }
 
+/// Whether the snodra-catalog add-on is attached to this hub.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonView {
+    /// `absent` (never attached), `live` (attached now) or `lost` (attached before, gone now).
+    pub state: &'static str,
+    /// Registrations admitted without the add-on's compatibility check.
+    pub unchecked_registrations: u64,
+}
+
+impl AddonView {
+    /// No add-on: the state of every hub until the add-on contract exists.
+    pub fn absent() -> Self {
+        Self {
+            state: "absent",
+            unchecked_registrations: 0,
+        }
+    }
+}
+
 /// The whole catalogue, or the part of it for one type.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CatalogView {
@@ -111,6 +131,8 @@ pub struct CatalogView {
     /// The most recent schema conflicts, newest first (at most 20); empty when there are none and
     /// with the catalogue off.
     pub conflicts: Vec<ConflictView>,
+    /// The snodra-catalog add-on; `absent` with the catalogue off.
+    pub addon: AddonView,
 }
 
 /// `at` as RFC 3339 in UTC with milliseconds (`2026-12-26T10:15:30.123Z`); a time before the
@@ -189,6 +211,7 @@ impl CatalogView {
             entries,
             events,
             conflicts: Vec::new(),
+            addon: AddonView::absent(),
         }
     }
 
@@ -199,6 +222,7 @@ impl CatalogView {
             entries: Vec::new(),
             events: Vec::new(),
             conflicts: Vec::new(),
+            addon: AddonView::absent(),
         }
     }
 
@@ -355,7 +379,7 @@ mod tests {
         let json = serde_json::to_string(&CatalogView::of(&[], &[])).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":true,"entries":[],"events":[],"conflicts":[]}"#
+            r#"{"enabled":true,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0}}"#
         );
     }
 
@@ -364,7 +388,7 @@ mod tests {
         let json = serde_json::to_string(&CatalogView::disabled()).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":false,"entries":[],"events":[],"conflicts":[]}"#
+            r#"{"enabled":false,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0}}"#
         );
     }
 

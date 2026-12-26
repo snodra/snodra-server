@@ -1701,7 +1701,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": true, "entries": [], "events": [], "conflicts": []})
+            serde_json::json!({"enabled": true, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0}})
         );
 
         register_catalogue(&s);
@@ -2046,7 +2046,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": []})
+            serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0}})
         );
         let (status, json) = get_json(&app, "/api/v1/catalog/orders.PlaceOrder").await;
         assert_eq!(status, StatusCode::NOT_FOUND);

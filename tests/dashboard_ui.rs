@@ -1482,6 +1482,96 @@ async fn the_catalogue_page_lists_contracts_and_events_and_opens_their_schemas()
     drop(c);
 }
 
+/// Two live versions of one type offer Compare, which lists their schema differences as text
+/// (a `$ref` it does not follow reads "not compared"); every row shows its usage and lifecycle,
+/// and the page says what needs the snodra-catalog add-on.
+#[tokio::test]
+async fn the_catalogue_page_compares_versions_and_shows_usage_and_lifecycle() {
+    use snodra_server::proto::{ContractKind, MessageContract, Register};
+    let Some(browser) = browser() else {
+        eprintln!("no Chrome or Chromium found: headless check skipped");
+        return;
+    };
+    let (grpc, http) = common::start_hub_with_http(config()).await;
+    let http: SocketAddr = http.unwrap();
+    let profiles = std::env::temp_dir().join(format!(
+        "snodra-server-ui-catalog-compare-{}",
+        std::process::id()
+    ));
+    let version = |payload_version: u32, schema: &[u8]| MessageContract {
+        r#type: "orders.PlaceOrder".into(),
+        kind: ContractKind::Command as i32,
+        payload_version,
+        response_version: 1,
+        payload_schema: schema.to_vec(),
+        response_schema: br#"{"type":"object"}"#.to_vec(),
+        schema_override: true,
+        ..MessageContract::default()
+    };
+    // An instance declares one contract per type: each version comes from its own instance.
+    let mut live = Vec::new();
+    for contract in [
+        version(
+            1,
+            br#"{"properties":{"id":{"type":"string"},"note":{"$ref":"<b>a</b>"}},"type":"object"}"#,
+        ),
+        version(
+            2,
+            br#"{"properties":{"id":{"type":"string"},"note":{"$ref":"<b>b</b>"},"total":{"type":"number"}},"required":["total"],"type":"object"}"#,
+        ),
+    ] {
+        let mut c = FakeClient::connect(grpc).await;
+        c.send_raw_register(Register {
+            instance_id: c.instance_id.clone(),
+            service_name: "orders-service".into(),
+            command_types: vec!["orders.PlaceOrder".into()],
+            contracts: vec![contract],
+            initial_permits: common::PERMITS,
+            ..Register::default()
+        })
+        .await;
+        c.expect_ack().await;
+        live.push(c);
+    }
+
+    let (dom, _) = rendered(&browser, http, "catalog", &profiles.join("closed")).await;
+    for marker in [
+        "History, compatibility policies, deprecation and the audit need the snodra-catalog add-on.",
+        ">Usage</th>",
+        ">Lifecycle</th>",
+        "title=\"deprecation needs snodra-catalog\">active</span>",
+        "title=\"Never routed by this hub\">0</td>",
+        ">Compare</button>",
+    ] {
+        assert!(dom.contains(marker), "{marker:?} missing in {dom}");
+    }
+    assert!(
+        !dom.contains("class=\"diff\""),
+        "nothing is compared yet: {dom}"
+    );
+
+    let (dom, _) = rendered(
+        &browser,
+        http,
+        "catalog?compare=c:orders.PlaceOrder@2.1",
+        &profiles.join("compare"),
+    )
+    .await;
+    for marker in [
+        "/properties/total",
+        "property total added",
+        "total is now required",
+        "/properties/note/$ref",
+        "not compared",
+        "No differences.",
+    ] {
+        assert!(dom.contains(marker), "{marker:?} missing in {dom}");
+    }
+    assert!(!dom.contains("<b>"), "{dom}");
+    let _ = std::fs::remove_dir_all(&profiles);
+    drop(live);
+}
+
 /// A type with a live contract links to its catalogue entry; one without a contract stays text.
 #[tokio::test]
 async fn the_types_page_links_a_type_to_its_catalogue_entry() {

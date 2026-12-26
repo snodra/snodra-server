@@ -16,8 +16,10 @@ use axum::response::{IntoResponse, Redirect, Response};
 use rust_embed::Embed;
 use xxhash_rust::xxh64::xxh64;
 
+/// The `node --test` files stay out of the binary.
 #[derive(Embed)]
 #[folder = "ui/"]
+#[exclude = "*.test.mjs"]
 struct Assets;
 
 /// The page; `{{build}}` in it is replaced by [`build_id`].
@@ -158,6 +160,15 @@ mod tests {
         assert!(page.contains("ctx.api.get('catalog')"));
         assert!(page.contains("enabled !== false"));
         assert!(page.contains("The catalogue is off on this hub (SNODRA_SERVER_CATALOG=off)."));
+    }
+
+    #[test]
+    fn the_schema_diff_is_embedded_and_its_tests_are_not() {
+        let names = names();
+        assert!(names.iter().any(|n| n == "schemadiff.js"), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".test.mjs")), "{names:?}");
+        let page = Assets::get("pages/catalog.js").expect("catalog.js is embedded");
+        assert!(String::from_utf8_lossy(&page.data).contains("from '../schemadiff.js'"));
     }
 
     #[test]

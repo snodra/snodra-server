@@ -79,11 +79,23 @@ jobs:
           persist-credentials: false
       - run: for t in scripts/*.test.sh; do sh "$t" || exit 1; done
 
+  # The dashboard's pure modules (ui/*.test.mjs, never embedded in the binary).
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - run: node --test 'ui/*.test.mjs'
+
   # Versions are cut here, from the Conventional Commit subjects since the last tag
   # (scripts/next-version.sh): feat -> minor, fix/perf -> patch, anything else -> no release.
   # Below 1.0.0 nothing computes a major; 1.0.0 is declared by hand.
   version:
-    needs: [fmt, clippy, test, scripts]
+    needs: [fmt, clippy, test, scripts, ui]
     # Pushes to main of this repository only: never a fork or a pull request, and never the
     # release commit itself (a GITHUB_TOKEN push starts no workflow anyway).
     if: >-
