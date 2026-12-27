@@ -1699,6 +1699,43 @@ impl Registry {
             .collect()
     }
 
+    /// For each of `contracts` and of `events`, whether it is live on this hub with the same
+    /// documents (a version of 0 reads as 1), read under one lock: those need no compatibility
+    /// check.
+    pub fn live_with_same_documents<'a>(
+        &self,
+        contracts: impl Iterator<Item = &'a RegisteredContract>,
+        events: impl Iterator<Item = &'a RegisteredEvent>,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let inner = self.inner.lock().unwrap();
+        let contracts = contracts
+            .map(|c| {
+                let key = ContractKey {
+                    type_name: c.key.type_name.clone(),
+                    payload_version: resolve_version(c.key.payload_version),
+                    response_version: resolve_version(c.key.response_version),
+                };
+                inner.contracts.get(&key).is_some_and(|live| {
+                    live.payload_schema == c.payload_schema
+                        && live.response_schema == c.response_schema
+                })
+            })
+            .collect();
+        let events = events
+            .map(|e| {
+                let key = EventKey {
+                    type_name: e.key.type_name.clone(),
+                    payload_version: resolve_version(e.key.payload_version),
+                };
+                inner
+                    .events
+                    .get(&key)
+                    .is_some_and(|live| live.payload_schema == e.payload_schema)
+            })
+            .collect();
+        (contracts, events)
+    }
+
     /// The live contract with exactly this key, without the schema hashes (empty strings): one
     /// map lookup under the lock, nothing else is copied.
     pub fn contract(&self, key: &ContractKey) -> Option<Contract> {

@@ -1,0 +1,1706 @@
+//! The hub's side of the `snodra-catalog` add-on: the add-on keeps the catalogue's history,
+//! compatibility policies, lifecycle (deprecation and retirement) and audit, and the hub calls it
+//! through the reserved types `snodra.catalog.*` with hub-internal requests
+//! ([`Router::query_internal`], [`Router::command_internal`]), like any client.
+//!
+//! The hub keeps caches only:
+//!
+//! * **Presence.** Whether a `snodra-catalog` session handles `snodra.catalog.Check` now, and
+//!   whether one has since this process started: [`AddonState::Absent`] (never),
+//!   [`AddonState::Live`] or [`AddonState::Lost`].
+//! * **The lifecycle cache**, read with `snodra.catalog.Lifecycle` when the add-on connects and
+//!   every `SNODRA_SERVER_CATALOG_REFRESH`. When the add-on goes away the last cache is kept; a hub
+//!   that never saw the add-on has an empty one. Retirement is enforced from it for every new
+//!   registration, live on this hub or not.
+//! * **The last check** of each contract on this hub (the `last_check` of the gRPC catalogue).
+//! * **Two bounded queues**: the `snodra.catalog.Record`s still to send (retried while the add-on
+//!   is unreachable), and the registrations accepted unchecked while the add-on was lost or slow,
+//!   checked and recorded once it answers again if their session is still live (oldest dropped
+//!   first, counted). A late `incompatible` never disconnects anyone: the pod gets a `Notice`.
+//!
+//! A `Register` is checked ([`CatalogAddon::check_registration`]) after its contracts are
+//! validated and before they are recorded in the registry: every declared contract against the
+//! lifecycle cache (a retired one refuses the whole `Register`), and the contracts not already
+//! live on this hub with the same documents with one batched `snodra.catalog.Check`, within
+//! `SNODRA_SERVER_CATALOG_CHECK_TIMEOUT`. An add-on that is absent, unreachable or slow never holds
+//! a registration: it is accepted unchecked. The add-on's own registrations are never checked.
+//!
+//! Everything the add-on answers is untrusted input: bounded, parsed into the hub's own types
+//! (unknown fields are dropped), clipped before it reaches a log line or a `Notice`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use tonic::Status;
+use tracing::{debug, warn};
+
+use crate::auth::{CATALOG_SERVICE, is_catalog_type};
+use crate::catalog::{ContractKey, EventKey};
+use crate::config::{AddonMode, Config};
+use crate::context::ContextId;
+use crate::proto::{
+    CompatibilityCheck, CompatibilityVerdict, ContractLifecycle, ErrorCode, Notice, NoticeKind,
+    ServerMessage, server_message,
+};
+use crate::registry::{Kind, RegisteredContract, RegisteredEvent, RegisteredTypes, Registry};
+use crate::router::{RouteError, Router};
+use crate::session::Sessions;
+use crate::telemetry::Metrics;
+
+pub const CHECK: &str = "snodra.catalog.Check";
+pub const RECORD: &str = "snodra.catalog.Record";
+pub const HISTORY: &str = "snodra.catalog.History";
+pub const LIFECYCLE: &str = "snodra.catalog.Lifecycle";
+pub const AUDIT: &str = "snodra.catalog.Audit";
+pub const SET_POLICY: &str = "snodra.catalog.SetPolicy";
+pub const DEPRECATE: &str = "snodra.catalog.Deprecate";
+pub const UNDEPRECATE: &str = "snodra.catalog.Undeprecate";
+pub const RETIRE: &str = "snodra.catalog.Retire";
+
+/// The event browser add-on registers in required mode before the catalogue add-on is live.
+const EVENT_BROWSER_SERVICE: &str = "snodra-event-browser";
+
+/// The most contracts one `Check` or `Record` carries (the add-on's bound).
+pub const MAX_CONTRACTS: usize = 256;
+/// How long the hub waits for a `Record` or a `Lifecycle` answer.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// A `Notice` of one kind for one contract goes to one session at most this often.
+pub const NOTICE_INTERVAL: Duration = Duration::from_secs(3600);
+/// A `Notice` message is cut to this many bytes (the protocol's bound).
+pub const MAX_NOTICE_MESSAGE: usize = 1024;
+/// A reason, a policy or a lifecycle message from the add-on is cut to this many bytes.
+const MAX_TEXT: usize = 512;
+/// The reasons of one result the hub keeps.
+const MAX_REASONS: usize = 32;
+/// Throttle entries kept before the stale ones are swept.
+const THROTTLE_SWEEP_AT: usize = 10_000;
+
+// ---------------------------------------------------------------------------------------------
+// Wire messages (the add-on's `messages.rs`, mirrored: JSON payloads in camelCase, times in
+// RFC 3339 UTC; an event's `responseVersion` is 0 and its `responseSchema` null).
+
+/// What a contract is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefKind {
+    Command,
+    Query,
+    Event,
+}
+
+/// A contract: `(type, payload version, response version)` of a command or query, or
+/// `(type, payload version)` of an event (`responseVersion` 0).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractRef {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub kind: RefKind,
+    pub payload_version: u32,
+    pub response_version: u32,
+}
+
+/// A contract with its documents, as a pod registered it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractDoc {
+    #[serde(flatten)]
+    pub contract: ContractRef,
+    pub payload_schema: Value,
+    #[serde(default)]
+    pub response_schema: Option<Value>,
+    pub service: String,
+    pub instance: String,
+    #[serde(default)]
+    pub schema_override: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verdict {
+    Compatible,
+    Incompatible,
+    CannotProve,
+    Retired,
+    ContentChanged,
+    New,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Compatible => "compatible",
+            Verdict::Incompatible => "incompatible",
+            Verdict::CannotProve => "cannot-prove",
+            Verdict::Retired => "retired",
+            Verdict::ContentChanged => "content-changed",
+            Verdict::New => "new",
+        }
+    }
+
+    /// `incompatible` or `content-changed`: what the add-on's enforcement decides about.
+    pub fn breaks(self) -> bool {
+        matches!(self, Verdict::Incompatible | Verdict::ContentChanged)
+    }
+
+    fn proto(self) -> CompatibilityVerdict {
+        match self {
+            Verdict::Compatible => CompatibilityVerdict::Compatible,
+            Verdict::Incompatible => CompatibilityVerdict::Incompatible,
+            Verdict::CannotProve => CompatibilityVerdict::CannotProve,
+            Verdict::ContentChanged => CompatibilityVerdict::ContentChanged,
+            Verdict::New => CompatibilityVerdict::New,
+            // A retired contract is refused, never live; read as unchecked if it ever shows.
+            Verdict::Retired => CompatibilityVerdict::Unchecked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LifecycleState {
+    Active,
+    Deprecated,
+    Retired,
+}
+
+impl LifecycleState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LifecycleState::Active => "active",
+            LifecycleState::Deprecated => "deprecated",
+            LifecycleState::Retired => "retired",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Enforcement {
+    Warn,
+    Refuse,
+}
+
+/// `snodra.catalog.Check` (query).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub contracts: Vec<ContractDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckAnswer {
+    pub results: Vec<CheckResult>,
+    pub enforcement: Enforcement,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckResult {
+    pub contract: ContractRef,
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    pub lifecycle: LifecycleState,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub retire_at: Option<String>,
+}
+
+/// `snodra.catalog.Record` (command, the hub only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Record {
+    pub hub_id: String,
+    pub at: String,
+    pub contracts: Vec<ContractDoc>,
+    #[serde(default)]
+    pub verdicts: Vec<Verdict>,
+    #[serde(default)]
+    pub unchecked: bool,
+}
+
+/// `snodra.catalog.History` (query).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct History {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryAnswer {
+    pub versions: Vec<VersionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionEntry {
+    #[serde(flatten)]
+    pub contract: ContractRef,
+    pub payload_schema: Value,
+    #[serde(default)]
+    pub response_schema: Option<Value>,
+    pub payload_hash: String,
+    #[serde(default)]
+    pub response_hash: Option<String>,
+    pub first_seen: String,
+    pub last_seen: String,
+    #[serde(default)]
+    pub services: Vec<String>,
+}
+
+/// `snodra.catalog.Lifecycle` (query).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Lifecycle {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleAnswer {
+    pub entries: Vec<LifecycleEntry>,
+    #[serde(default)]
+    pub policies: Vec<TypePolicy>,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecycleEntry {
+    #[serde(flatten)]
+    pub contract: ContractRef,
+    pub lifecycle: LifecycleState,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub retire_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypePolicy {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub policy: String,
+}
+
+/// `snodra.catalog.Audit` (query).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Audit {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditAnswer {
+    pub entries: Vec<AuditEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+    pub action: String,
+    pub subject: Value,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+/// `snodra.catalog.SetPolicy` (command, admins).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPolicy {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub policy: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+}
+
+/// `snodra.catalog.Deprecate` (command, admins).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Deprecate {
+    pub contract: ContractRef,
+    pub message: String,
+    #[serde(default)]
+    pub retire_at: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+}
+
+/// `snodra.catalog.Undeprecate` (command, admins).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Undeprecate {
+    pub contract: ContractRef,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+}
+
+/// `snodra.catalog.Retire` (command, admins).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Retire {
+    pub contract: ContractRef,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Times
+
+/// `at` as RFC 3339 in UTC with milliseconds.
+pub fn rfc3339(at: SystemTime) -> String {
+    crate::catalog_api::rfc3339(at)
+}
+
+/// Parses an RFC 3339 time (`2026-12-26T10:15:30Z`, with any fraction of a second and a `Z` or a
+/// `±HH:MM` offset). `None` for anything else, or a time before the epoch.
+pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let part = s.get(from..to)?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    if second > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut nanos: u64 = 0;
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let mut scale = 100_000_000u64;
+        for c in frac[..digits].bytes().take(9) {
+            nanos += u64::from(c - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &frac[digits..];
+    }
+    let offset_secs: i64 = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let ob = rest.as_bytes();
+            if ob.len() != 6 || !matches!(ob[0], b'+' | b'-') || ob[3] != b':' {
+                return None;
+            }
+            let h: i64 = rest.get(1..3)?.parse().ok()?;
+            let m: i64 = rest.get(4..6)?.parse().ok()?;
+            let sign = if ob[0] == b'-' { -1 } else { 1 };
+            sign * (h * 3600 + m * 60)
+        }
+    };
+    // Days from the civil date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    let secs = u64::try_from(secs).ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_nanos(nanos))
+}
+
+fn unix_ms(at: SystemTime) -> i64 {
+    crate::catalog::unix_ms(Some(at))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hub-side state
+
+/// Whether the add-on is attached to this hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddonState {
+    /// No `snodra-catalog` session since this hub started.
+    Absent,
+    /// A `snodra-catalog` session handles `snodra.catalog.Check` now.
+    Live,
+    /// One did, and none does now.
+    Lost,
+}
+
+impl AddonState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AddonState::Absent => "absent",
+            AddonState::Live => "live",
+            AddonState::Lost => "lost",
+        }
+    }
+}
+
+/// What the lifecycle, the notices and the last check are about: a command or query contract,
+/// or an event contract.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SubjectKey {
+    Contract(ContractKey),
+    Event(EventKey),
+}
+
+impl std::fmt::Display for SubjectKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SubjectKey::Contract(k) => write!(f, "contract {k}"),
+            SubjectKey::Event(k) => write!(f, "{k}"),
+        }
+    }
+}
+
+impl SubjectKey {
+    fn of_ref(c: &ContractRef) -> Self {
+        match c.kind {
+            RefKind::Event => SubjectKey::Event(EventKey {
+                type_name: c.type_name.clone(),
+                payload_version: c.payload_version,
+            }),
+            _ => SubjectKey::Contract(ContractKey {
+                type_name: c.type_name.clone(),
+                payload_version: c.payload_version,
+                response_version: c.response_version,
+            }),
+        }
+    }
+
+    fn notice(&self, kind: NoticeKind, message: &str, retire_at: Option<SystemTime>) -> Notice {
+        let (type_name, payload_version, response_version, event) = match self {
+            SubjectKey::Contract(k) => (
+                k.type_name.clone(),
+                k.payload_version,
+                k.response_version,
+                false,
+            ),
+            SubjectKey::Event(k) => (k.type_name.clone(), k.payload_version, 0, true),
+        };
+        Notice {
+            kind: kind as i32,
+            r#type: type_name,
+            payload_version,
+            response_version,
+            event,
+            message: clip_bytes(message, MAX_NOTICE_MESSAGE),
+            retire_at_ms: retire_at.map_or(0, unix_ms),
+        }
+    }
+}
+
+/// The lifecycle of one contract, as the cache holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleInfo {
+    pub state: LifecycleState,
+    pub message: Option<String>,
+    pub retire_at: Option<SystemTime>,
+}
+
+impl LifecycleInfo {
+    /// The state at `now`: a deprecation whose retirement date has passed is a retirement.
+    pub fn state_at(&self, now: SystemTime) -> LifecycleState {
+        match (self.state, self.retire_at) {
+            (LifecycleState::Deprecated, Some(at)) if at <= now => LifecycleState::Retired,
+            (state, _) => state,
+        }
+    }
+
+    pub fn proto_state(&self, now: SystemTime) -> ContractLifecycle {
+        match self.state_at(now) {
+            LifecycleState::Active => ContractLifecycle::Active,
+            LifecycleState::Deprecated => ContractLifecycle::Deprecated,
+            LifecycleState::Retired => ContractLifecycle::Retired,
+        }
+    }
+}
+
+/// The last compatibility check of one contract on this hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastCheck {
+    /// `None`: accepted unchecked.
+    pub verdict: Option<Verdict>,
+    pub reasons: Vec<String>,
+    pub checked_at: Option<SystemTime>,
+}
+
+impl LastCheck {
+    pub fn proto(&self) -> CompatibilityCheck {
+        CompatibilityCheck {
+            verdict: self
+                .verdict
+                .map_or(CompatibilityVerdict::Unchecked, Verdict::proto)
+                as i32,
+            reasons: self.reasons.clone(),
+            checked_at_ms: self.checked_at.map_or(0, unix_ms),
+        }
+    }
+
+    /// `unchecked`, or the verdict's name.
+    pub fn verdict_str(&self) -> &'static str {
+        self.verdict.map_or("unchecked", Verdict::as_str)
+    }
+}
+
+/// How a call to the add-on ended, for the `outcome` label.
+fn outcome(e: &RouteError) -> &'static str {
+    match e.code {
+        ErrorCode::Timeout => "timeout",
+        ErrorCode::HandlerError if refused(e) => "refused",
+        _ => "unavailable",
+    }
+}
+
+/// The add-on refused the request itself (`HANDLER_ERROR` with details
+/// `{"code":"INVALID_REQUEST"}`); a refusal is final, anything else may pass on a retry.
+pub fn refused(e: &RouteError) -> bool {
+    e.code == ErrorCode::InvalidRequest
+        || (e.code == ErrorCode::HandlerError
+            && serde_json::from_slice::<Value>(&e.details)
+                .ok()
+                .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_owned))
+                .is_some_and(|c| c == "INVALID_REQUEST"))
+}
+
+/// `s` cut to at most `max` bytes on a character boundary.
+fn clip_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// One registration accepted unchecked, to check and record once the add-on answers.
+#[derive(Debug, Clone)]
+struct Unchecked {
+    ctx: ContextId,
+    instance: String,
+    token: u64,
+    at: SystemTime,
+    docs: Vec<ContractDoc>,
+    /// Accepted while the add-on was lost or slow (not absent): counted and shown on the page.
+    counted: bool,
+}
+
+#[derive(Default)]
+struct Queues {
+    records: VecDeque<Record>,
+    unchecked: VecDeque<Unchecked>,
+}
+
+/// The verdict on one contract and its reasons.
+type Checked = (Verdict, Vec<String>);
+
+/// What [`CatalogAddon::check_registration`] decided about one `Register`.
+#[derive(Debug, Default)]
+pub struct RegistrationCheck {
+    /// The `Register` is refused: the reason it counts under and the status.
+    pub refusal: Option<(&'static str, Status)>,
+    /// The documents of the contracts that were asked (empty when none was), with their verdicts
+    /// (`None`: accepted unchecked).
+    checked: Vec<(ContractDoc, Option<Checked>)>,
+    /// Contracts live here already with the same documents: recorded without a verdict.
+    already_live: Vec<ContractDoc>,
+    /// Notices for the pod once its `RegisterAck` is queued.
+    notices: Vec<(NoticeKind, SubjectKey, Notice)>,
+    unchecked: bool,
+    counted: bool,
+}
+
+pub struct CatalogAddon {
+    registry: Arc<Registry>,
+    sessions: Arc<Sessions>,
+    config: Arc<Config>,
+    metrics: Arc<Metrics>,
+    /// A `snodra-catalog` session was live at some point since this hub started.
+    seen: AtomicBool,
+    lifecycle: RwLock<HashMap<SubjectKey, LifecycleInfo>>,
+    /// Some contract in the cache is not active: the request path looks it up only then.
+    any_lifecycle: AtomicBool,
+    last_checks: Mutex<HashMap<SubjectKey, LastCheck>>,
+    queues: Mutex<Queues>,
+    /// Registrations in the unchecked queue accepted while the add-on was lost or slow.
+    counted_unchecked: AtomicU64,
+    throttle: Mutex<HashMap<(String, u64, i32, SubjectKey), Instant>>,
+    wake: Notify,
+}
+
+impl CatalogAddon {
+    pub fn new(
+        registry: Arc<Registry>,
+        sessions: Arc<Sessions>,
+        config: Arc<Config>,
+        metrics: Arc<Metrics>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            sessions,
+            config,
+            metrics,
+            seen: AtomicBool::new(false),
+            lifecycle: RwLock::new(HashMap::new()),
+            any_lifecycle: AtomicBool::new(false),
+            last_checks: Mutex::new(HashMap::new()),
+            queues: Mutex::new(Queues::default()),
+            counted_unchecked: AtomicU64::new(0),
+            throttle: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+        })
+    }
+
+    fn live(&self) -> bool {
+        self.registry.has_live_handler(&ContextId::default(), CHECK)
+    }
+
+    pub fn state(&self) -> AddonState {
+        if self.live() {
+            self.seen.store(true, Ordering::Relaxed);
+            AddonState::Live
+        } else if self.seen.load(Ordering::Relaxed) {
+            AddonState::Lost
+        } else {
+            AddonState::Absent
+        }
+    }
+
+    /// Registrations accepted unchecked while the add-on was lost or slow, not checked yet.
+    pub fn unchecked_registrations(&self) -> u64 {
+        self.counted_unchecked.load(Ordering::Relaxed)
+    }
+
+    /// A `snodra-catalog` session registered: the add-on is seen, and the worker reads the
+    /// lifecycle and sends what waits at once.
+    pub fn addon_connected(&self) {
+        self.seen.store(true, Ordering::Relaxed);
+        self.wake.notify_one();
+    }
+
+    /// Whether any contract in the lifecycle cache is deprecated or retired: the request path
+    /// looks a contract up only then.
+    pub fn has_lifecycle(&self) -> bool {
+        self.any_lifecycle.load(Ordering::Relaxed)
+    }
+
+    /// The cached lifecycle of `key` (`None`: active, or no add-on yet).
+    pub fn lifecycle(&self, key: &SubjectKey) -> Option<LifecycleInfo> {
+        if !self.any_lifecycle.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.lifecycle.read().unwrap().get(key).cloned()
+    }
+
+    /// The last check of `key` on this hub.
+    pub fn last_check(&self, key: &SubjectKey) -> Option<LastCheck> {
+        self.last_checks.lock().unwrap().get(key).cloned()
+    }
+
+    /// Replaces the lifecycle cache with `answer` (entries that are active are dropped).
+    pub fn set_lifecycle(&self, answer: &LifecycleAnswer) {
+        let entries: HashMap<SubjectKey, LifecycleInfo> = answer
+            .entries
+            .iter()
+            .filter(|e| e.lifecycle != LifecycleState::Active)
+            .map(|e| {
+                (
+                    SubjectKey::of_ref(&e.contract),
+                    LifecycleInfo {
+                        state: e.lifecycle,
+                        message: e.message.as_deref().map(|m| clip_bytes(m, MAX_TEXT)),
+                        retire_at: e.retire_at.as_deref().and_then(parse_rfc3339),
+                    },
+                )
+            })
+            .collect();
+        let any = !entries.is_empty();
+        *self.lifecycle.write().unwrap() = entries;
+        self.any_lifecycle.store(any, Ordering::Relaxed);
+    }
+
+    // ---- notices ---------------------------------------------------------------------------
+
+    /// Sends `notice` to the session `instance`/`token` unless that session had a notice of the
+    /// same kind for the same contract within [`NOTICE_INTERVAL`].
+    fn send_notice(
+        &self,
+        ctx: &ContextId,
+        instance: &str,
+        token: u64,
+        kind: NoticeKind,
+        key: &SubjectKey,
+        notice: Notice,
+    ) -> bool {
+        let now = Instant::now();
+        {
+            let mut throttle = self.throttle.lock().unwrap();
+            let slot = (instance.to_string(), token, kind as i32, key.clone());
+            if !allow(&mut throttle, slot, now) {
+                return false;
+            }
+        }
+        let msg = ServerMessage {
+            message: Some(server_message::Message::Notice(notice)),
+        };
+        if self
+            .sessions
+            .send_if_current(ctx, instance, token, msg)
+            .is_ok()
+        {
+            self.metrics.catalog_notice(match kind {
+                NoticeKind::Deprecated => "deprecated",
+                _ => "incompatible",
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A session sent a request to the command or query contract `key`: a `deprecated` notice
+    /// when the contract is deprecated (or retired: still routed), throttled per session.
+    pub fn note_send(&self, ctx: &ContextId, sender: &str, token: u64, key: ContractKey) {
+        if !self.any_lifecycle.load(Ordering::Relaxed) {
+            return;
+        }
+        let key = SubjectKey::Contract(key);
+        let Some(info) = self.lifecycle(&key) else {
+            return;
+        };
+        let notice = key.notice(
+            NoticeKind::Deprecated,
+            &deprecation_text(&key, &info, SystemTime::now()),
+            info.retire_at,
+        );
+        self.send_notice(ctx, sender, token, NoticeKind::Deprecated, &key, notice);
+    }
+
+    // ---- registration ----------------------------------------------------------------------
+
+    /// Checks a `Register` of `service`/`instance` whose contracts and events are `types`, before
+    /// it is recorded. Never waits longer than `SNODRA_SERVER_CATALOG_CHECK_TIMEOUT` for the add-on.
+    pub async fn check_registration(
+        &self,
+        router: &Arc<Router>,
+        service: &str,
+        instance: &str,
+        types: &RegisteredTypes,
+    ) -> RegistrationCheck {
+        let mut out = RegistrationCheck::default();
+        // The add-on's own registrations are never checked nor recorded.
+        if service == CATALOG_SERVICE {
+            return out;
+        }
+        // Required mode: nothing registers until the add-on is live, except the hub's add-ons
+        // (so they can connect first).
+        if self.config.catalog_addon == AddonMode::Required
+            && service != EVENT_BROWSER_SERVICE
+            && !self.live()
+        {
+            out.refusal = Some((
+                "catalog_addon_unavailable",
+                Status::unavailable(
+                    "snodra-catalog is not connected and SNODRA_SERVER_CATALOG_ADDON is required",
+                ),
+            ));
+            return out;
+        }
+        let now = SystemTime::now();
+        let contracts: Vec<&RegisteredContract> = types
+            .contracts
+            .iter()
+            .filter(|c| !is_catalog_type(&c.key.type_name))
+            .collect();
+        let events: Vec<&RegisteredEvent> = types.events.iter().collect();
+        // Retirement, from the cache, for every contract: whether it is live here or not.
+        for key in contracts
+            .iter()
+            .map(|c| SubjectKey::Contract(resolved(&c.key)))
+            .chain(
+                events
+                    .iter()
+                    .map(|e| SubjectKey::Event(resolved_event(&e.key))),
+            )
+        {
+            if let Some(info) = self.lifecycle(&key) {
+                match info.state_at(now) {
+                    LifecycleState::Retired => {
+                        out.refusal = Some(("retired_contract", retired_status(&key, &info)));
+                        return out;
+                    }
+                    LifecycleState::Deprecated => {
+                        let notice = key.notice(
+                            NoticeKind::Deprecated,
+                            &deprecation_text(&key, &info, now),
+                            info.retire_at,
+                        );
+                        out.notices.push((NoticeKind::Deprecated, key, notice));
+                    }
+                    LifecycleState::Active => {}
+                }
+            }
+        }
+        let (live_contracts, live_events) = self
+            .registry
+            .live_with_same_documents(contracts.iter().copied(), events.iter().copied());
+        let mut ask = Vec::new();
+        for (c, live) in contracts.iter().zip(live_contracts) {
+            let doc = contract_doc(c, service, instance);
+            if live {
+                out.already_live.push(doc);
+            } else {
+                ask.push(doc);
+            }
+        }
+        for (e, live) in events.iter().zip(live_events) {
+            let doc = event_doc(e, service, instance);
+            if live {
+                out.already_live.push(doc);
+            } else {
+                ask.push(doc);
+            }
+        }
+        if ask.is_empty() {
+            return out;
+        }
+        let state = self.state();
+        let answer = match state {
+            AddonState::Live => self.check(router, &ask).await,
+            _ => None,
+        };
+        let Some(answer) = answer else {
+            if self.config.catalog_addon == AddonMode::Required && service != EVENT_BROWSER_SERVICE
+            {
+                out.refusal = Some((
+                    "catalog_addon_unavailable",
+                    Status::unavailable(
+                        "snodra-catalog did not answer the compatibility check and SNODRA_SERVER_CATALOG_ADDON is required",
+                    ),
+                ));
+                return out;
+            }
+            out.unchecked = true;
+            out.counted = state != AddonState::Absent;
+            if out.counted {
+                warn!(
+                    service = %crate::auth::clip(service),
+                    instance = %crate::auth::clip(instance),
+                    contracts = ask.len(),
+                    addon = state.as_str(),
+                    "registration accepted unchecked: snodra-catalog did not answer"
+                );
+            }
+            out.checked = ask.into_iter().map(|d| (d, None)).collect();
+            return out;
+        };
+        let enforcement = answer.enforcement;
+        let mut results: HashMap<SubjectKey, CheckResult> = answer
+            .results
+            .into_iter()
+            .map(|r| (SubjectKey::of_ref(&r.contract), r))
+            .collect();
+        for doc in ask {
+            let key = SubjectKey::of_ref(&doc.contract);
+            let Some(r) = results.remove(&key) else {
+                // The add-on left this one out: accepted as unchecked would be, recorded unchecked.
+                out.checked.push((doc, None));
+                continue;
+            };
+            let reasons: Vec<String> = r
+                .reasons
+                .iter()
+                .take(MAX_REASONS)
+                .map(|s| clip_bytes(s, MAX_TEXT))
+                .collect();
+            let policy = clip_bytes(&r.policy, MAX_TEXT);
+            match r.verdict {
+                Verdict::Retired => {
+                    let info = LifecycleInfo {
+                        state: LifecycleState::Retired,
+                        message: r.message.as_deref().map(|m| clip_bytes(m, MAX_TEXT)),
+                        retire_at: None,
+                    };
+                    out.refusal = Some(("retired_contract", retired_status(&key, &info)));
+                    return out;
+                }
+                v if v.breaks() && enforcement == Enforcement::Refuse => {
+                    out.refusal = Some((
+                        "incompatible_contract",
+                        Status::failed_precondition(clip_bytes(
+                            &format!(
+                                "{key} is {} (policy {policy}): {}",
+                                v.as_str(),
+                                reason_text(&reasons)
+                            ),
+                            4096,
+                        )),
+                    ));
+                    return out;
+                }
+                v if v.breaks() => {
+                    warn!(
+                        service = %crate::auth::clip(service),
+                        instance = %crate::auth::clip(instance),
+                        contract = %key,
+                        verdict = v.as_str(),
+                        policy = %policy,
+                        reasons = %reason_text(&reasons),
+                        "registration accepted with an incompatible contract (snodra-catalog enforcement is warn)"
+                    );
+                    let notice = key.notice(
+                        NoticeKind::Incompatible,
+                        &format!(
+                            "{key} is {} (policy {policy}): {}",
+                            v.as_str(),
+                            reason_text(&reasons)
+                        ),
+                        None,
+                    );
+                    out.notices
+                        .push((NoticeKind::Incompatible, key.clone(), notice));
+                }
+                Verdict::CannotProve => {
+                    warn!(
+                        service = %crate::auth::clip(service),
+                        contract = %key,
+                        reasons = %reason_text(&reasons),
+                        "registration accepted: snodra-catalog cannot prove the contract compatible"
+                    );
+                }
+                _ => {}
+            }
+            if r.lifecycle == LifecycleState::Deprecated
+                && !out
+                    .notices
+                    .iter()
+                    .any(|(k, s, _)| *k == NoticeKind::Deprecated && *s == key)
+            {
+                let info = LifecycleInfo {
+                    state: LifecycleState::Deprecated,
+                    message: r.message.clone(),
+                    retire_at: r.retire_at.as_deref().and_then(parse_rfc3339),
+                };
+                let notice = key.notice(
+                    NoticeKind::Deprecated,
+                    &deprecation_text(&key, &info, now),
+                    info.retire_at,
+                );
+                out.notices
+                    .push((NoticeKind::Deprecated, key.clone(), notice));
+            }
+            out.checked.push((doc, Some((r.verdict, reasons))));
+        }
+        out
+    }
+
+    /// Takes in a registration that [`CatalogAddon::check_registration`] let through and the
+    /// registry recorded: the last checks, the record to send (or the unchecked registration to
+    /// check later). The notices go out with [`CatalogAddon::send_notices`] once the ack is queued.
+    pub fn accepted(&self, ctx: &ContextId, instance: &str, token: u64, check: &RegistrationCheck) {
+        let now = SystemTime::now();
+        {
+            let mut last = self.last_checks.lock().unwrap();
+            for (doc, verdict) in &check.checked {
+                let key = SubjectKey::of_ref(&doc.contract);
+                let entry = match verdict {
+                    Some((v, reasons)) => LastCheck {
+                        verdict: Some(*v),
+                        reasons: reasons.clone(),
+                        checked_at: Some(now),
+                    },
+                    None => LastCheck {
+                        verdict: None,
+                        reasons: Vec::new(),
+                        checked_at: None,
+                    },
+                };
+                last.insert(key, entry);
+            }
+        }
+        let at = rfc3339(now);
+        let mut records = Vec::new();
+        if check.unchecked {
+            // Lost or slow: counted and shown. Absent: kept too, so the registrations live when
+            // the add-on first connects are checked and recorded then.
+            if check.counted {
+                self.metrics.catalog_unchecked();
+                self.counted_unchecked.fetch_add(1, Ordering::Relaxed);
+            }
+            let docs = check.checked.iter().map(|(d, _)| d.clone()).collect();
+            self.push_unchecked(Unchecked {
+                ctx: ctx.clone(),
+                instance: instance.to_string(),
+                token,
+                at: now,
+                docs,
+                counted: check.counted,
+            });
+        } else if !check.checked.is_empty() {
+            let (docs, verdicts): (Vec<_>, Vec<_>) = check
+                .checked
+                .iter()
+                .map(|(d, v)| (d.clone(), v.as_ref().map(|(v, _)| *v)))
+                .unzip();
+            if verdicts.iter().all(Option::is_some) {
+                records.extend(self.records(&at, docs, verdicts.into_iter().flatten().collect()));
+            } else {
+                // Some were left out of the answer: they are recorded without verdicts.
+                records.extend(self.records(&at, docs, Vec::new()));
+            }
+        }
+        if !check.already_live.is_empty() {
+            records.extend(self.records(&at, check.already_live.clone(), Vec::new()));
+        }
+        if !records.is_empty() && self.state() != AddonState::Absent {
+            let mut q = self.queues.lock().unwrap();
+            for r in records {
+                if q.records.len() >= self.config.catalog_unchecked_queue {
+                    q.records.pop_front();
+                    self.metrics.catalog_addon_call("record", "dropped");
+                }
+                q.records.push_back(r);
+            }
+            drop(q);
+            self.wake.notify_one();
+        }
+    }
+
+    /// The pod's notices, sent once its `RegisterAck` is queued.
+    pub fn send_notices(
+        &self,
+        ctx: &ContextId,
+        instance: &str,
+        token: u64,
+        check: RegistrationCheck,
+    ) {
+        for (kind, key, notice) in check.notices {
+            self.send_notice(ctx, instance, token, kind, &key, notice);
+        }
+    }
+
+    /// `docs` as `Record`s of at most [`MAX_CONTRACTS`] contracts.
+    fn records(&self, at: &str, docs: Vec<ContractDoc>, verdicts: Vec<Verdict>) -> Vec<Record> {
+        let with_verdicts = verdicts.len() == docs.len();
+        let mut verdicts = verdicts.into_iter();
+        docs.chunks(MAX_CONTRACTS)
+            .map(|chunk| Record {
+                hub_id: self.config.hub_id.clone(),
+                at: at.to_string(),
+                contracts: chunk.to_vec(),
+                verdicts: if with_verdicts {
+                    verdicts.by_ref().take(chunk.len()).collect()
+                } else {
+                    Vec::new()
+                },
+                unchecked: false,
+            })
+            .collect()
+    }
+
+    fn push_unchecked(&self, item: Unchecked) {
+        let mut q = self.queues.lock().unwrap();
+        if q.unchecked.len() >= self.config.catalog_unchecked_queue
+            && let Some(dropped) = q.unchecked.pop_front()
+        {
+            if dropped.counted {
+                self.counted_unchecked.fetch_sub(1, Ordering::Relaxed);
+            }
+            self.metrics.catalog_addon_call("check", "dropped");
+        }
+        q.unchecked.push_back(item);
+    }
+
+    // ---- calls -----------------------------------------------------------------------------
+
+    /// One `snodra.catalog.Check` per [`MAX_CONTRACTS`] documents, within the check timeout
+    /// overall. `None` when the add-on did not answer them all in time, refused, or answered
+    /// something the hub cannot read.
+    pub async fn check(&self, router: &Arc<Router>, docs: &[ContractDoc]) -> Option<CheckAnswer> {
+        let budget = self.config.catalog_check_timeout;
+        let calls = async {
+            let mut all = CheckAnswer {
+                results: Vec::new(),
+                enforcement: Enforcement::Warn,
+            };
+            for chunk in docs.chunks(MAX_CONTRACTS) {
+                let payload = serde_json::to_vec(&Check {
+                    contracts: chunk.to_vec(),
+                })
+                .ok()?;
+                let answer = router
+                    .query_internal(CHECK, payload, budget, HashMap::new())
+                    .await;
+                let answer = match answer {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        self.metrics.catalog_addon_call("check", outcome(&e));
+                        debug!(error = %e, "snodra.catalog.Check failed");
+                        return None;
+                    }
+                };
+                match serde_json::from_slice::<CheckAnswer>(&answer) {
+                    Ok(a) => {
+                        if a.enforcement == Enforcement::Refuse {
+                            all.enforcement = Enforcement::Refuse;
+                        }
+                        all.results.extend(a.results);
+                    }
+                    Err(e) => {
+                        self.metrics.catalog_addon_call("check", "unavailable");
+                        warn!(error = %e, "snodra.catalog.Check answer unreadable");
+                        return None;
+                    }
+                }
+            }
+            self.metrics.catalog_addon_call("check", "ok");
+            Some(all)
+        };
+        match tokio::time::timeout(budget, calls).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.metrics.catalog_addon_call("check", "timeout");
+                None
+            }
+        }
+    }
+
+    /// Reads the lifecycle into the cache; false when the add-on did not answer.
+    pub async fn refresh_lifecycle(&self, router: &Arc<Router>) -> bool {
+        let answer = router
+            .query_internal(LIFECYCLE, b"{}".to_vec(), CALL_TIMEOUT, HashMap::new())
+            .await;
+        match answer.map(|b| serde_json::from_slice::<LifecycleAnswer>(&b)) {
+            Ok(Ok(a)) => {
+                self.metrics.catalog_addon_call("lifecycle", "ok");
+                self.set_lifecycle(&a);
+                true
+            }
+            Ok(Err(e)) => {
+                self.metrics.catalog_addon_call("lifecycle", "unavailable");
+                warn!(error = %e, "snodra.catalog.Lifecycle answer unreadable");
+                false
+            }
+            Err(e) => {
+                self.metrics.catalog_addon_call("lifecycle", outcome(&e));
+                debug!(error = %e, "snodra.catalog.Lifecycle failed");
+                false
+            }
+        }
+    }
+
+    /// Sends the waiting records, oldest first, until one fails for a reason that may pass.
+    async fn send_records(&self, router: &Arc<Router>) {
+        loop {
+            let Some(record) = self.queues.lock().unwrap().records.pop_front() else {
+                return;
+            };
+            let Ok(payload) = serde_json::to_vec(&record) else {
+                continue;
+            };
+            match router
+                .command_internal(RECORD, payload, CALL_TIMEOUT, HashMap::new())
+                .await
+            {
+                Ok(()) => self.metrics.catalog_addon_call("record", "ok"),
+                Err(e) if refused(&e) => {
+                    self.metrics.catalog_addon_call("record", "refused");
+                    warn!(error = %crate::auth::clip(&e.message), "snodra-catalog refused a record; dropped");
+                }
+                Err(e) => {
+                    self.metrics.catalog_addon_call("record", outcome(&e));
+                    self.queues.lock().unwrap().records.push_front(record);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Checks and records the registrations accepted unchecked whose session is still live.
+    async fn check_late(&self, router: &Arc<Router>) {
+        loop {
+            let Some(item) = self.queues.lock().unwrap().unchecked.pop_front() else {
+                return;
+            };
+            let still_live = self.sessions.token_of(&item.ctx, &item.instance) == Some(item.token);
+            if !still_live {
+                if item.counted {
+                    self.counted_unchecked.fetch_sub(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let Some(answer) = self.check(router, &item.docs).await else {
+                self.queues.lock().unwrap().unchecked.push_front(item);
+                return;
+            };
+            if item.counted {
+                self.counted_unchecked.fetch_sub(1, Ordering::Relaxed);
+            }
+            let mut results: HashMap<SubjectKey, CheckResult> = answer
+                .results
+                .into_iter()
+                .map(|r| (SubjectKey::of_ref(&r.contract), r))
+                .collect();
+            let now = SystemTime::now();
+            let mut verdicts = Vec::with_capacity(item.docs.len());
+            for doc in &item.docs {
+                let key = SubjectKey::of_ref(&doc.contract);
+                let Some(r) = results.remove(&key) else {
+                    continue;
+                };
+                let reasons: Vec<String> = r
+                    .reasons
+                    .iter()
+                    .take(MAX_REASONS)
+                    .map(|s| clip_bytes(s, MAX_TEXT))
+                    .collect();
+                self.last_checks.lock().unwrap().insert(
+                    key.clone(),
+                    LastCheck {
+                        verdict: Some(r.verdict),
+                        reasons: reasons.clone(),
+                        checked_at: Some(now),
+                    },
+                );
+                if r.verdict.breaks() {
+                    warn!(
+                        instance = %crate::auth::clip(&item.instance),
+                        contract = %key,
+                        verdict = r.verdict.as_str(),
+                        reasons = %reason_text(&reasons),
+                        "a registration accepted unchecked turned out incompatible; it keeps serving"
+                    );
+                    let notice = key.notice(
+                        NoticeKind::Incompatible,
+                        &format!(
+                            "{key} is {} (policy {}): {}",
+                            r.verdict.as_str(),
+                            clip_bytes(&r.policy, MAX_TEXT),
+                            reason_text(&reasons)
+                        ),
+                        None,
+                    );
+                    self.send_notice(
+                        &item.ctx,
+                        &item.instance,
+                        item.token,
+                        NoticeKind::Incompatible,
+                        &key,
+                        notice,
+                    );
+                }
+                verdicts.push(r.verdict);
+            }
+            let verdicts = if verdicts.len() == item.docs.len() {
+                verdicts
+            } else {
+                Vec::new()
+            };
+            let records = self.records(&rfc3339(item.at), item.docs, verdicts);
+            {
+                let mut q = self.queues.lock().unwrap();
+                q.records.extend(records);
+            }
+            self.send_records(router).await;
+        }
+    }
+
+    /// One pass of the worker: the lifecycle when due, then the records, then the late checks.
+    async fn work(&self, router: &Arc<Router>, refresh: bool) {
+        if !self.live() {
+            return;
+        }
+        self.seen.store(true, Ordering::Relaxed);
+        if refresh {
+            self.refresh_lifecycle(router).await;
+        }
+        self.send_records(router).await;
+        self.check_late(router).await;
+    }
+}
+
+/// Runs the add-on's background work until `stopping`: the lifecycle refresh every
+/// `SNODRA_SERVER_CATALOG_REFRESH` (and at once when the add-on connects), the records and the
+/// late checks.
+pub async fn run(router: Arc<Router>, stopping: CancellationToken) {
+    let addon = Arc::clone(router.catalog_addon());
+    let every = addon.config.catalog_refresh;
+    let mut next_refresh = tokio::time::Instant::now();
+    loop {
+        let woken = tokio::select! {
+            _ = stopping.cancelled() => return,
+            _ = addon.wake.notified() => true,
+            _ = tokio::time::sleep_until(next_refresh) => false,
+        };
+        let now = tokio::time::Instant::now();
+        let refresh = woken || now >= next_refresh;
+        if refresh {
+            next_refresh = now + every;
+        }
+        let pass = addon.work(&router, refresh);
+        tokio::select! {
+            _ = stopping.cancelled() => return,
+            _ = pass => {}
+        }
+    }
+}
+
+/// Whether `slot` may have a notice at `now` (and records it when it may): one per
+/// [`NOTICE_INTERVAL`]. Sweeps the stale entries once the map grows past
+/// [`THROTTLE_SWEEP_AT`].
+fn allow<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Instant>, slot: K, now: Instant) -> bool {
+    if let Some(last) = map.get(&slot)
+        && now.saturating_duration_since(*last) < NOTICE_INTERVAL
+    {
+        return false;
+    }
+    if map.len() >= THROTTLE_SWEEP_AT {
+        map.retain(|_, at| now.saturating_duration_since(*at) < NOTICE_INTERVAL);
+    }
+    map.insert(slot, now);
+    true
+}
+
+fn reason_text(reasons: &[String]) -> String {
+    if reasons.is_empty() {
+        "no reason given".to_string()
+    } else {
+        reasons.join("; ")
+    }
+}
+
+fn deprecation_text(key: &SubjectKey, info: &LifecycleInfo, now: SystemTime) -> String {
+    let mut text = format!("{key} is deprecated");
+    if let Some(m) = info.message.as_deref().filter(|m| !m.is_empty()) {
+        text.push_str(": ");
+        text.push_str(m);
+    }
+    if let Some(at) = info.retire_at
+        && at > now
+    {
+        text.push_str(&format!(" (retires at {})", rfc3339(at)));
+    }
+    text
+}
+
+fn retired_status(key: &SubjectKey, info: &LifecycleInfo) -> Status {
+    let mut text = format!("{key} is retired: new registrations are refused");
+    if let Some(m) = info.message.as_deref().filter(|m| !m.is_empty()) {
+        text.push_str(" (");
+        text.push_str(m);
+        text.push(')');
+    }
+    Status::failed_precondition(text)
+}
+
+fn resolved(key: &ContractKey) -> ContractKey {
+    ContractKey {
+        type_name: key.type_name.clone(),
+        payload_version: key.payload_version.max(1),
+        response_version: key.response_version.max(1),
+    }
+}
+
+fn resolved_event(key: &EventKey) -> EventKey {
+    EventKey {
+        type_name: key.type_name.clone(),
+        payload_version: key.payload_version.max(1),
+    }
+}
+
+fn schema_value(canonical: &str) -> Value {
+    serde_json::from_str(canonical).unwrap_or_else(|_| Value::Object(Default::default()))
+}
+
+fn contract_doc(c: &RegisteredContract, service: &str, instance: &str) -> ContractDoc {
+    let key = resolved(&c.key);
+    ContractDoc {
+        contract: ContractRef {
+            type_name: key.type_name,
+            kind: match c.kind {
+                Kind::Command => RefKind::Command,
+                Kind::Query => RefKind::Query,
+            },
+            payload_version: key.payload_version,
+            response_version: key.response_version,
+        },
+        payload_schema: schema_value(&c.payload_schema),
+        response_schema: Some(schema_value(&c.response_schema)),
+        service: service.to_string(),
+        instance: instance.to_string(),
+        schema_override: c.schema_override,
+    }
+}
+
+fn event_doc(e: &RegisteredEvent, service: &str, instance: &str) -> ContractDoc {
+    let key = resolved_event(&e.key);
+    ContractDoc {
+        contract: ContractRef {
+            type_name: key.type_name,
+            kind: RefKind::Event,
+            payload_version: key.payload_version,
+            response_version: 0,
+        },
+        payload_schema: schema_value(&e.payload_schema),
+        response_schema: None,
+        service: service.to_string(),
+        instance: instance.to_string(),
+        schema_override: e.schema_override,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wire_messages_are_written_as_the_add_on_reads_them() {
+        let doc = ContractDoc {
+            contract: ContractRef {
+                type_name: "orders.PlaceOrder".into(),
+                kind: RefKind::Command,
+                payload_version: 2,
+                response_version: 1,
+            },
+            payload_schema: json!({"type": "object"}),
+            response_schema: Some(json!({"type": "object"})),
+            service: "orders-service".into(),
+            instance: "orders-1".into(),
+            schema_override: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&doc).unwrap(),
+            json!({"type": "orders.PlaceOrder", "kind": "command", "payloadVersion": 2,
+                "responseVersion": 1, "payloadSchema": {"type": "object"},
+                "responseSchema": {"type": "object"}, "service": "orders-service",
+                "instance": "orders-1", "schemaOverride": true})
+        );
+        let event = ContractDoc {
+            contract: ContractRef {
+                type_name: "orders.OrderPlaced".into(),
+                kind: RefKind::Event,
+                payload_version: 1,
+                response_version: 0,
+            },
+            response_schema: None,
+            ..doc.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["responseSchema"],
+            Value::Null
+        );
+        let record = Record {
+            hub_id: "hub-1".into(),
+            at: "2026-12-26T10:15:30.123Z".into(),
+            contracts: vec![doc],
+            verdicts: vec![Verdict::CannotProve],
+            unchecked: false,
+        };
+        let v = serde_json::to_value(&record).unwrap();
+        assert_eq!(v["hubId"], "hub-1");
+        assert_eq!(v["verdicts"], json!(["cannot-prove"]));
+        assert_eq!(v["unchecked"], false);
+        // An answer as the add-on writes it (chrono times, extra fields ignored).
+        let answer: CheckAnswer = serde_json::from_value(json!({
+            "results": [{"contract": {"type": "t.A", "kind": "query", "payloadVersion": 1,
+                "responseVersion": 1}, "verdict": "content-changed", "policy": "BACKWARD",
+                "reasons": ["payload: /x changed"], "lifecycle": "deprecated",
+                "message": "use v2", "retireAt": "2027-01-01T00:00:00.123456789Z",
+                "future": true}],
+            "enforcement": "refuse"
+        }))
+        .unwrap();
+        assert_eq!(answer.results[0].verdict, Verdict::ContentChanged);
+        assert_eq!(answer.enforcement, Enforcement::Refuse);
+        let audit: AuditAnswer = serde_json::from_value(json!({
+            "entries": [{"id": 7, "at": "2026-12-26T10:15:30Z", "actor": null, "hubId": "h",
+                "action": "registered", "subject": {"type": "t.A"}, "detail": {}}],
+            "next": 6
+        }))
+        .unwrap();
+        assert_eq!((audit.entries[0].id, audit.next), (7, Some(6)));
+        let admin = serde_json::to_value(Deprecate {
+            contract: ContractRef {
+                type_name: "t.A".into(),
+                kind: RefKind::Query,
+                payload_version: 1,
+                response_version: 1,
+            },
+            message: "m".into(),
+            retire_at: None,
+            actor: Some("dashboard".into()),
+            hub_id: Some("h".into()),
+        })
+        .unwrap();
+        assert_eq!(admin["hubId"], "h");
+        assert_eq!(admin["contract"]["kind"], "query");
+        assert_eq!(
+            serde_json::to_value(History::default()).unwrap(),
+            json!({}),
+            "optional filters are left out"
+        );
+    }
+
+    #[test]
+    fn rfc3339_parses_what_the_add_on_writes() {
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(at(0)));
+        assert_eq!(
+            parse_rfc3339("2026-12-26T10:15:30.123Z"),
+            Some(at(1_798_280_130_123))
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-26T10:15:30.123456789Z"),
+            Some(at(1_798_280_130_123) + Duration::from_nanos(456_789))
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-26T11:15:30.123+01:00"),
+            Some(at(1_798_280_130_123))
+        );
+        assert_eq!(
+            parse_rfc3339("2000-02-29T00:00:00Z"),
+            Some(at(951_782_400_000))
+        );
+        for bad in [
+            "",
+            "2026-12-26",
+            "2026-12-26T10:15:30",
+            "2026-13-26T10:15:30Z",
+            "2026-12-26T10:15:30.Z",
+            "2026-12-26T10:15:30+0100",
+            "1969-12-31T23:59:59Z",
+            "2026-12-26T1a:15:30Z",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad:?}");
+        }
+        let now = SystemTime::now();
+        let back = parse_rfc3339(&rfc3339(now)).unwrap();
+        assert!(now.duration_since(back).unwrap() < Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_notice_slot_opens_once_an_hour() {
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        assert!(allow(&mut map, "a", t0));
+        assert!(!allow(&mut map, "a", t0 + Duration::from_secs(1)));
+        assert!(
+            allow(&mut map, "b", t0 + Duration::from_secs(1)),
+            "another slot"
+        );
+        assert!(!allow(
+            &mut map,
+            "a",
+            t0 + NOTICE_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(allow(&mut map, "a", t0 + NOTICE_INTERVAL));
+        // The map is swept of stale slots once it is large.
+        let mut big: HashMap<usize, Instant> = (0..THROTTLE_SWEEP_AT).map(|i| (i, t0)).collect();
+        assert!(allow(&mut big, usize::MAX, t0 + NOTICE_INTERVAL));
+        assert_eq!(big.len(), 1);
+    }
+
+    #[test]
+    fn a_deprecation_past_its_date_is_a_retirement() {
+        let now = SystemTime::now();
+        let info = |retire_at| LifecycleInfo {
+            state: LifecycleState::Deprecated,
+            message: None,
+            retire_at,
+        };
+        assert_eq!(info(None).state_at(now), LifecycleState::Deprecated);
+        assert_eq!(
+            info(Some(now + Duration::from_secs(60))).state_at(now),
+            LifecycleState::Deprecated
+        );
+        assert_eq!(info(Some(now)).state_at(now), LifecycleState::Retired);
+        assert_eq!(
+            info(Some(now - Duration::from_secs(1))).proto_state(now),
+            ContractLifecycle::Retired
+        );
+    }
+
+    #[test]
+    fn the_add_on_s_refusals_are_told_from_its_outages() {
+        let err = |code, details: &[u8]| RouteError {
+            code,
+            message: "m".into(),
+            details: details.to_vec(),
+        };
+        assert!(refused(&err(
+            ErrorCode::HandlerError,
+            br#"{"code":"INVALID_REQUEST"}"#
+        )));
+        assert!(refused(&err(ErrorCode::InvalidRequest, b"")));
+        assert!(!refused(&err(
+            ErrorCode::HandlerError,
+            br#"{"code":"UNAVAILABLE"}"#
+        )));
+        assert!(!refused(&err(ErrorCode::HandlerError, b"garbage")));
+        assert!(!refused(&err(ErrorCode::NoHandler, b"")));
+        assert_eq!(outcome(&err(ErrorCode::Timeout, b"")), "timeout");
+        assert_eq!(outcome(&err(ErrorCode::NoHandler, b"")), "unavailable");
+        assert_eq!(
+            outcome(&err(
+                ErrorCode::HandlerError,
+                br#"{"code":"INVALID_REQUEST"}"#
+            )),
+            "refused"
+        );
+    }
+
+    #[test]
+    fn a_notice_message_is_cut_on_a_character_boundary() {
+        let long = "é".repeat(MAX_NOTICE_MESSAGE);
+        let cut = clip_bytes(&long, MAX_NOTICE_MESSAGE);
+        assert!(cut.len() <= MAX_NOTICE_MESSAGE);
+        assert!(cut.chars().all(|c| c == 'é'));
+    }
+}

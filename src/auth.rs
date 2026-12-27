@@ -57,6 +57,43 @@ pub fn is_events_type(type_name: &str) -> bool {
     type_name.len() > EVENTS_NAMESPACE.len() && type_name.starts_with(EVENTS_NAMESPACE)
 }
 
+/// The reserved namespace of the snodra-catalog add-on's types: only a session of service
+/// [`CATALOG_SERVICE`] may register a type in it, and under access control its ACL entry needs
+/// `catalog = true`, whatever its `handle` says.
+pub const CATALOG_NAMESPACE: &str = "snodra.catalog.";
+
+/// The service the snodra-catalog add-on registers as.
+pub const CATALOG_SERVICE: &str = "snodra-catalog";
+
+/// True when `type_name` is in [`CATALOG_NAMESPACE`] (the namespace itself is not a type).
+pub fn is_catalog_type(type_name: &str) -> bool {
+    type_name.len() > CATALOG_NAMESPACE.len() && type_name.starts_with(CATALOG_NAMESPACE)
+}
+
+/// Who may send a type of [`CATALOG_NAMESPACE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogSend {
+    /// `Check`, `History` and `Lifecycle` read: any client may send them (under access control,
+    /// any authenticated one, without a `send` pattern).
+    Anyone,
+    /// `Audit` and the admin commands: under access control the sender's ACL entry needs
+    /// `catalog-admin = true` (a `send` pattern never grants them).
+    Admin,
+    /// `Record`: the hub only; refused from every client in every mode.
+    Hub,
+}
+
+/// How [`CatalogSend`] judges `type_name`, a type of [`CATALOG_NAMESPACE`]: the read-only types
+/// are open, `Record` is the hub's, and everything else (the admin commands, `Audit`, and any type
+/// a later add-on adds) needs the admin right.
+pub fn catalog_send(type_name: &str) -> CatalogSend {
+    match type_name.strip_prefix(CATALOG_NAMESPACE) {
+        Some("Check" | "History" | "Lifecycle") => CatalogSend::Anyone,
+        Some("Record") => CatalogSend::Hub,
+        _ => CatalogSend::Admin,
+    }
+}
+
 /// Constant-time comparison, the only way this module (and the dashboard token check) compares
 /// secret-derived bytes.
 pub mod ct {
@@ -367,6 +404,24 @@ fn warn_events_handle(at: &str, handle: &[Pattern], raw: &[String]) {
                 "ACL handle pattern covers snodra.events.* types, which handle never grants: the event browser needs event-browser = true"
             );
         }
+        if covers_catalog(pattern) {
+            warn!(
+                entry = %at,
+                pattern = %text,
+                "ACL handle pattern covers snodra.catalog.* types, which handle never grants: the snodra-catalog add-on needs catalog = true"
+            );
+        }
+    }
+}
+
+/// True when `pattern` reaches for the catalogue add-on's namespace (see [`covers_events`]).
+fn covers_catalog(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Any => false,
+        Pattern::Prefix(prefix) => {
+            CATALOG_NAMESPACE.starts_with(prefix.as_str()) || prefix.starts_with(CATALOG_NAMESPACE)
+        }
+        Pattern::Exact(e) => is_catalog_type(e),
     }
 }
 
@@ -384,6 +439,10 @@ pub struct AclEntry {
     pub control: bool,
     /// The token may register the event browser's `snodra.events.*` types.
     pub event_browser: bool,
+    /// The token may register the snodra-catalog add-on's `snodra.catalog.*` types.
+    pub catalog: bool,
+    /// The token may send the catalogue's admin commands and read its audit.
+    pub catalog_admin: bool,
     /// Free text for the operator ("rotation 2026-11"); never used for decisions.
     pub label: Option<String>,
 }
@@ -396,6 +455,8 @@ impl AclEntry {
             send: &self.send,
             control: self.control,
             event_browser: self.event_browser,
+            catalog: self.catalog,
+            catalog_admin: self.catalog_admin,
         }
     }
 }
@@ -412,6 +473,12 @@ pub struct Rights<'a> {
     /// Registering the event browser's `snodra.events.*` types; `handle` never
     /// grants them.
     pub event_browser: bool,
+    /// Registering the snodra-catalog add-on's `snodra.catalog.*` types; `handle` never grants
+    /// them.
+    pub catalog: bool,
+    /// Sending the catalogue's admin commands (`SetPolicy`, `Deprecate`, `Undeprecate`,
+    /// `Retire`) and `Audit`, and the catalogue actions of the HTTP API.
+    pub catalog_admin: bool,
 }
 
 /// The ACL entry a credential resolves through.
@@ -523,6 +590,10 @@ pub struct ServiceEntry {
     pub control: bool,
     /// The service may register the event browser's `snodra.events.*` types.
     pub event_browser: bool,
+    /// The service may register the snodra-catalog add-on's `snodra.catalog.*` types.
+    pub catalog: bool,
+    /// The service may send the catalogue's admin commands and read its audit.
+    pub catalog_admin: bool,
 }
 
 impl ServiceEntry {
@@ -533,6 +604,8 @@ impl ServiceEntry {
             send: &self.send,
             control: self.control,
             event_browser: self.event_browser,
+            catalog: self.catalog,
+            catalog_admin: self.catalog_admin,
         }
     }
 }
@@ -565,6 +638,10 @@ struct RawService {
     control: bool,
     #[serde(default, rename = "event-browser")]
     event_browser: bool,
+    #[serde(default)]
+    catalog: bool,
+    #[serde(default, rename = "catalog-admin")]
+    catalog_admin: bool,
     contexts: Option<Vec<String>>,
 }
 
@@ -599,6 +676,10 @@ struct RawEntry {
     control: bool,
     #[serde(default, rename = "event-browser")]
     event_browser: bool,
+    #[serde(default)]
+    catalog: bool,
+    #[serde(default, rename = "catalog-admin")]
+    catalog_admin: bool,
     contexts: Option<Vec<String>>,
     label: Option<String>,
 }
@@ -633,6 +714,8 @@ impl Acl {
                 send: parse_patterns(&at, "send", &e.send)?,
                 control: e.control,
                 event_browser: e.event_browser,
+                catalog: e.catalog,
+                catalog_admin: e.catalog_admin,
                 label: e.label,
                 service: e.service,
             });
@@ -655,6 +738,8 @@ impl Acl {
                 send: parse_patterns(&at, "send", &e.send)?,
                 control: e.control,
                 event_browser: e.event_browser,
+                catalog: e.catalog,
+                catalog_admin: e.catalog_admin,
                 name: e.name,
             });
         }
@@ -1836,6 +1921,24 @@ impl Authorizer {
                     clip(sender_service)
                 ),
             )),
+            Some(rights) if is_catalog_type(type_name) => match catalog_send(type_name) {
+                CatalogSend::Anyone => None,
+                CatalogSend::Admin if rights.catalog_admin => None,
+                CatalogSend::Admin => Some(Denied::new(
+                    "catalog_admin_denied",
+                    DeniedCode::PermissionDenied,
+                    format!(
+                        "service {} is not allowed to send type {}: it needs the catalog-admin right",
+                        clip(sender_service),
+                        clip(type_name)
+                    ),
+                )),
+                CatalogSend::Hub => Some(Denied::new(
+                    "send_denied",
+                    DeniedCode::PermissionDenied,
+                    format!("type {} is sent by the hub only", clip(type_name)),
+                )),
+            },
             Some(rights) if !may_send(rights.send, type_name) => Some(Denied::new(
                 "send_denied",
                 DeniedCode::PermissionDenied,
@@ -1963,6 +2066,20 @@ fn judge(
                 "service {} may not handle {}: {EVENTS_NAMESPACE}* types need the event-browser right",
                 clip(service),
                 listed(&events)
+            ),
+        ));
+    }
+    // The catalogue add-on's namespace is the `catalog` right's alone, the same way.
+    let (catalog, others): (Vec<&String>, Vec<&String>) =
+        others.into_iter().partition(|t| is_catalog_type(t));
+    if !rights.catalog && !catalog.is_empty() {
+        out.push(Denied::new(
+            "catalog_denied",
+            DeniedCode::PermissionDenied,
+            format!(
+                "service {} may not handle {}: {CATALOG_NAMESPACE}* types need the catalog right",
+                clip(service),
+                listed(&catalog)
             ),
         ));
     }
@@ -3049,6 +3166,168 @@ event-browser = false
         assert_eq!(off.admit(None, "orders", &events).refused, None);
     }
 
+    // ---- the catalog and catalog-admin rights ----
+
+    fn catalog_acl_text() -> String {
+        format!(
+            r#"
+[[token]]
+token_sha256 = "{catalog}"
+service = "snodra-catalog"
+catalog = true
+
+[[token]]
+token_sha256 = "{orders}"
+service = "orders"
+handle = ["*"]
+send = ["*"]
+
+[[token]]
+token_sha256 = "{admin}"
+service = "admin"
+catalog-admin = true
+
+[[service]]
+name = "snodra-catalog"
+catalog = true
+
+[[service]]
+name = "admin"
+catalog-admin = true
+"#,
+            catalog = hex("tok-catalog"),
+            orders = hex("tok-orders"),
+            admin = hex("tok-admin")
+        )
+    }
+
+    #[test]
+    fn catalog_rights_parse_in_acl() {
+        let acl = Acl::parse(&catalog_acl_text()).unwrap();
+        let catalog = acl.lookup(&digest_of("tok-catalog")).unwrap();
+        assert!(catalog.catalog && !catalog.catalog_admin);
+        let admin = acl.lookup(&digest_of("tok-admin")).unwrap();
+        assert!(admin.catalog_admin && !admin.catalog);
+        let orders = acl.lookup(&digest_of("tok-orders")).unwrap();
+        assert!(!orders.catalog && !orders.catalog_admin);
+        let service = |name: &str| acl.rights(&AclKey::Service(name.into())).unwrap();
+        assert!(service("snodra-catalog").catalog);
+        assert!(service("admin").catalog_admin);
+        let with = |line: &str| {
+            format!(
+                "[[token]]\ntoken_sha256 = \"{}\"\nservice = \"s\"\n{line}\n",
+                hex("t")
+            )
+        };
+        assert!(Acl::parse(&with("catalog = \"yes\"")).is_err());
+        assert!(Acl::parse(&with("catalog_admin = true")).is_err());
+        assert!(Acl::parse("[[service]]\nname = \"s\"\ncatalog-admin = 1\n").is_err());
+        let without = catalog_acl_text().replace("catalog-admin = true", "");
+        assert_ne!(Acl::parse(&without).unwrap(), acl);
+    }
+
+    #[test]
+    fn catalog_types_need_the_catalog_right_to_handle() {
+        let m = test_metrics();
+        let acl = Acl::parse(&catalog_acl_text()).unwrap();
+        let a = Authorizer::with_acl(AuthMode::Enforce, acl.clone(), m.metrics.clone());
+        let reserved = types(&["snodra.catalog.Check", "snodra.catalog.Record"]);
+        assert_eq!(
+            a.admit(Some(&token("tok-catalog")), "snodra-catalog", &reserved)
+                .refused,
+            None
+        );
+        // `handle = ["*"]` does not cover them.
+        let refused = a
+            .admit(Some(&token("tok-orders")), "orders", &reserved)
+            .refused
+            .expect("refused");
+        assert_eq!(refused.reason, "catalog_denied");
+        assert_eq!(
+            refused.message,
+            "service orders may not handle types snodra.catalog.Check, snodra.catalog.Record: snodra.catalog.* types need the catalog right"
+        );
+        // A neighbour is an ordinary type.
+        assert!(
+            a.recheck(
+                Some(&tok("tok-orders", "orders")),
+                "orders",
+                &types(&["snodra.catalogX.Check"])
+            )
+            .is_empty()
+        );
+        // JWT sessions resolve through `[[service]]`.
+        let jwt = Principal::jwt(
+            "snodra-catalog",
+            SystemTime::now() + Duration::from_secs(60),
+        );
+        assert!(
+            a.recheck(Some(&jwt), "snodra-catalog", &reserved)
+                .is_empty()
+        );
+        // Permissive counts and allows.
+        let p = Authorizer::with_acl(AuthMode::Permissive, acl, m.metrics.clone());
+        assert_eq!(
+            p.admit(Some(&token("tok-orders")), "orders", &reserved)
+                .refused,
+            None
+        );
+        assert_eq!(
+            m.counter(
+                "snodra_server_auth_violations_total",
+                "reason",
+                "catalog_denied"
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn catalog_types_are_sent_by_reads_anyone_admin_with_the_right_record_never() {
+        assert_eq!(catalog_send("snodra.catalog.Check"), CatalogSend::Anyone);
+        assert_eq!(catalog_send("snodra.catalog.History"), CatalogSend::Anyone);
+        assert_eq!(
+            catalog_send("snodra.catalog.Lifecycle"),
+            CatalogSend::Anyone
+        );
+        assert_eq!(catalog_send("snodra.catalog.Record"), CatalogSend::Hub);
+        for admin in [
+            "Audit",
+            "SetPolicy",
+            "Deprecate",
+            "Undeprecate",
+            "Retire",
+            "Later",
+        ] {
+            assert_eq!(
+                catalog_send(&format!("snodra.catalog.{admin}")),
+                CatalogSend::Admin,
+                "{admin}"
+            );
+        }
+        let m = test_metrics();
+        let a = Authorizer::with_acl(
+            AuthMode::Enforce,
+            Acl::parse(&catalog_acl_text()).unwrap(),
+            m.metrics.clone(),
+        );
+        let send = |t: &str, svc: &str, ty: &str| a.check_send(Some(&tok(t, svc)), svc, ty);
+        // A read needs no send pattern; `send = ["*"]` grants no admin command nor Record.
+        assert!(send("tok-admin", "admin", "snodra.catalog.Check").is_ok());
+        assert!(send("tok-catalog", "snodra-catalog", "snodra.catalog.History").is_ok());
+        let d = send("tok-orders", "orders", "snodra.catalog.Retire").unwrap_err();
+        assert_eq!(d.reason, "catalog_admin_denied");
+        assert!(d.message.contains("catalog-admin"), "{}", d.message);
+        assert!(send("tok-admin", "admin", "snodra.catalog.Retire").is_ok());
+        assert!(send("tok-admin", "admin", "snodra.catalog.Audit").is_ok());
+        for (t, svc) in [("tok-admin", "admin"), ("tok-orders", "orders")] {
+            assert_eq!(
+                send(t, svc, "snodra.catalog.Record").unwrap_err().reason,
+                "send_denied"
+            );
+        }
+    }
+
     #[test]
     fn a_mixed_register_reports_the_event_browser_denial_first() {
         let (a, _m) = authorizer(AuthMode::Enforce);
@@ -3128,11 +3407,16 @@ event-browser = false
         ]
         .join("\n");
         Acl::parse(&text).unwrap();
-        let warned: Vec<String> = crate::telemetry::test_support::logged()
-            .into_iter()
-            .filter(|l| l.message.contains("never grants"))
-            .map(|l| l.field("pattern").unwrap_or_default().to_string())
-            .collect();
+        let warned = |namespace: &str| -> Vec<String> {
+            crate::telemetry::test_support::logged()
+                .into_iter()
+                .filter(|l| l.message.contains("never grants") && l.message.contains(namespace))
+                .map(|l| l.field("pattern").unwrap_or_default().to_string())
+                .collect()
+        };
+        // `snodra.*` reaches for the catalogue add-on's namespace too.
+        assert_eq!(warned("snodra.catalog.*"), ["snodra.*"]);
+        let warned = warned("snodra.events.*");
         // A bare `*` is the usual "everything else" of an entry, not a reach for the namespace:
         // no warning for it.
         assert_eq!(

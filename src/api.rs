@@ -902,6 +902,34 @@ pub fn settings(c: &Config) -> SettingsView {
             "the schema catalogue: on keeps the contracts services declare and routes by version; off ignores them and routes by type name alone",
         ),
         setting(
+            "SNODRA_SERVER_CATALOG_ADDON",
+            c.catalog_addon.as_str().to_string(),
+            Some(d.catalog_addon.as_str().to_string()),
+            Plain,
+            "optional accepts registrations unchecked while the snodra-catalog add-on is absent or unreachable; required refuses them (UNAVAILABLE)",
+        ),
+        setting(
+            "SNODRA_SERVER_CATALOG_CHECK_TIMEOUT",
+            fmt_duration(c.catalog_check_timeout),
+            Some(fmt_duration(d.catalog_check_timeout)),
+            Plain,
+            "how long a Register waits for the snodra-catalog add-on's compatibility check before it is accepted unchecked",
+        ),
+        setting(
+            "SNODRA_SERVER_CATALOG_REFRESH",
+            fmt_duration(c.catalog_refresh),
+            Some(fmt_duration(d.catalog_refresh)),
+            Plain,
+            "how often the hub reads the snodra-catalog add-on's lifecycle (deprecations, retirements) into its cache",
+        ),
+        setting(
+            "SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE",
+            c.catalog_unchecked_queue.to_string(),
+            Some(d.catalog_unchecked_queue.to_string()),
+            Plain,
+            "registrations accepted unchecked kept to check and record once the add-on is back; the oldest is dropped past it",
+        ),
+        setting(
             "SNODRA_SERVER_EVENT_MAX_TAILS",
             c.event_max_tails.to_string(),
             Some(d.event_max_tails.to_string()),
@@ -1278,10 +1306,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} missing"))
         };
         // The eight settings of the event browser the hub read itself are gone.
-        assert_eq!(v.settings.len(), 50);
+        assert_eq!(v.settings.len(), 54);
         let catalog = get("SNODRA_SERVER_CATALOG");
         assert_eq!(catalog.value.as_deref(), Some("on"));
         assert_eq!(catalog.default.as_deref(), Some("on"));
+        for (name, default) in [
+            ("SNODRA_SERVER_CATALOG_ADDON", "optional"),
+            ("SNODRA_SERVER_CATALOG_CHECK_TIMEOUT", "2s"),
+            ("SNODRA_SERVER_CATALOG_REFRESH", "10s"),
+            ("SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE", "10000"),
+        ] {
+            let s = get(name);
+            assert_eq!(
+                (s.value.as_deref(), s.default.as_deref()),
+                (Some(default), Some(default)),
+                "{name}"
+            );
+        }
         for removed in crate::config::REMOVED_SETTINGS {
             assert!(v.settings.iter().all(|s| s.name != removed), "{removed}");
         }

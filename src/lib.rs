@@ -5,6 +5,7 @@ pub mod api;
 pub mod assets;
 pub mod auth;
 pub mod catalog;
+pub mod catalog_addon;
 pub mod catalog_api;
 pub mod catalog_service;
 pub mod cli;
@@ -282,6 +283,7 @@ pub async fn serve_with_shutdown(
         auth: Arc::clone(&auth),
         enabled: config.catalog,
         stopping: stopping.clone(),
+        addon: Arc::clone(router.catalog_addon()),
     };
 
     let hub = HubService {
@@ -294,6 +296,11 @@ pub async fn serve_with_shutdown(
         started: anchor.instant,
         heartbeat_timeout: config.heartbeat_timeout,
     };
+
+    // The snodra-catalog add-on's lifecycle refresh, records and late checks.
+    if config.catalog {
+        tokio::spawn(catalog_addon::run(Arc::clone(&router), stopping.clone()));
+    }
 
     let watchdog = tokio::spawn(watchdog(
         Arc::clone(&registry),

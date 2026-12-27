@@ -4,8 +4,9 @@
 
 use prost::Message;
 use snodra_server::proto::{
-    CatalogEntry, ContractKind, ContractLifecycle, EventContract, MessageContract, Notice,
-    NoticeKind, Register, ServerMessage, server_message,
+    CatalogEntry, CompatibilityCheck, CompatibilityVerdict, ContractKind, ContractLifecycle,
+    EventCatalogEntry, EventContract, MessageContract, Notice, NoticeKind, Register, ServerMessage,
+    server_message,
 };
 
 fn schema(title: &str) -> Vec<u8> {
@@ -64,6 +65,11 @@ fn catalog_entry_carries_schemas_and_versions() {
         lifecycle: ContractLifecycle::Deprecated as i32,
         deprecation_message: "use version 3".into(),
         retire_at_ms: 1_900_000_000_000,
+        last_check: Some(CompatibilityCheck {
+            verdict: CompatibilityVerdict::Incompatible as i32,
+            reasons: vec!["payload: /properties/id was removed".into()],
+            checked_at_ms: 1_800_000_000_000,
+        }),
     };
 
     let encoded = entry.encode_to_vec();
@@ -93,4 +99,40 @@ fn server_message_carries_a_notice() {
     let decoded = ServerMessage::decode(&message.encode_to_vec()[..]).expect("decode");
 
     assert_eq!(decoded, message);
+}
+
+#[test]
+fn the_last_check_has_its_field_numbers_and_verdicts() {
+    // CatalogEntry.last_check = 14, EventCatalogEntry.last_check = 9 (field key = number << 3 | 2).
+    let check = Some(CompatibilityCheck {
+        verdict: CompatibilityVerdict::New as i32,
+        reasons: vec![],
+        checked_at_ms: 1,
+    });
+    let entry = CatalogEntry {
+        last_check: check.clone(),
+        ..CatalogEntry::default()
+    };
+    assert_eq!(entry.encode_to_vec()[0], 14 << 3 | 2);
+    let event = EventCatalogEntry {
+        last_check: check,
+        ..EventCatalogEntry::default()
+    };
+    assert_eq!(event.encode_to_vec()[0], 9 << 3 | 2);
+    let numbers: Vec<i32> = [
+        CompatibilityVerdict::Unchecked,
+        CompatibilityVerdict::Compatible,
+        CompatibilityVerdict::Incompatible,
+        CompatibilityVerdict::CannotProve,
+        CompatibilityVerdict::ContentChanged,
+        CompatibilityVerdict::New,
+    ]
+    .into_iter()
+    .map(|v| v as i32)
+    .collect();
+    assert_eq!(numbers, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        CompatibilityVerdict::CannotProve.as_str_name(),
+        "COMPATIBILITY_VERDICT_CANNOT_PROVE"
+    );
 }

@@ -258,6 +258,9 @@ pub struct Metrics {
     event_tails: UpDownCounter<i64>,
     event_payload_views: Counter<u64>,
     catalog_requests: Counter<u64>,
+    catalog_unchecked: Counter<u64>,
+    catalog_addon_calls: Counter<u64>,
+    catalog_notices: Counter<u64>,
     /// The contracts `snodra_server_catalog_requests_total` exports, at most the edge bound. A
     /// contract keeps its place after it leaves (its exported series does too).
     catalog_series: Mutex<HashSet<ContractKey>>,
@@ -359,7 +362,7 @@ impl Metrics {
                 .build(),
             register_refused: meter
                 .u64_counter("snodra_server_register_refused_total")
-                .with_description("Register messages refused for a reason other than access control (that is snodra_server_auth_violations_total), per reason: missing_contract, unknown_contract, duplicate_contract, disagreeing_contract, invalid_schema, invalid_contract, schema_conflict, invalid_types, type_conflict, invalid_register")
+                .with_description("Register messages refused for a reason other than access control (that is snodra_server_auth_violations_total), per reason: missing_contract, unknown_contract, duplicate_contract, disagreeing_contract, invalid_schema, invalid_contract, schema_conflict, invalid_types, type_conflict, invalid_register, reserved_namespace, retired_contract, incompatible_contract, catalog_addon_unavailable")
                 .build(),
             scatter_targets: meter
                 .u64_histogram("snodra_server_scatter_targets")
@@ -452,6 +455,18 @@ impl Metrics {
             catalog_requests: meter
                 .u64_counter("snodra_server_catalog_requests_total")
                 .with_description("Requests routed per live contract (type, payload_version, response_version); a scatter-gather counts once per contract. At most SNODRA_SERVER_EDGE_STATS_MAX_EDGES label sets: past the bound a new contract is still counted in the catalogue but not exported")
+                .build(),
+            catalog_unchecked: meter
+                .u64_counter("snodra_catalog_unchecked_registrations_total")
+                .with_description("Registrations accepted without the snodra-catalog add-on's check (absent, unreachable or slow)")
+                .build(),
+            catalog_addon_calls: meter
+                .u64_counter("snodra_catalog_addon_calls_total")
+                .with_description("Calls of the hub to the snodra-catalog add-on, per call (check, record, lifecycle, history, audit, admin) and outcome (ok, refused, unavailable, timeout, dropped)")
+                .build(),
+            catalog_notices: meter
+                .u64_counter("snodra_catalog_notices_sent_total")
+                .with_description("Notices the hub sent to instances, per kind (deprecated, incompatible)")
                 .build(),
             catalog_series: Mutex::new(HashSet::new()),
             seen: Mutex::new(Seen::default()),
@@ -715,6 +730,27 @@ impl Metrics {
                 ],
             );
         }
+    }
+
+    /// One registration accepted without the add-on's check.
+    pub fn catalog_unchecked(&self) {
+        self.catalog_unchecked.add(1, &[]);
+    }
+
+    /// One call to the snodra-catalog add-on and how it ended.
+    pub fn catalog_addon_call(&self, call: &'static str, outcome: &'static str) {
+        self.catalog_addon_calls.add(
+            1,
+            &[
+                KeyValue::new("call", call),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+    }
+
+    /// One `Notice` sent to an instance.
+    pub fn catalog_notice(&self, kind: &'static str) {
+        self.catalog_notices.add(1, &[KeyValue::new("kind", kind)]);
     }
 
     /// The number of targets one scatter-gather query went to.

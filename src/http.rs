@@ -379,7 +379,9 @@ async fn api_catalog(State(s): State<HttpState>) -> Response {
         .map(|c| ConflictView::of(c, &s.anchor))
         .collect();
     fresh_json(
-        CatalogView::of(&s.registry.catalog(), &s.registry.events()).with_conflicts(conflicts),
+        CatalogView::of(&s.registry.catalog(), &s.registry.events())
+            .with_conflicts(conflicts)
+            .with_addon(s.router.catalog_addon()),
     )
 }
 
@@ -401,7 +403,7 @@ async fn api_catalog_type(State(s): State<HttpState>, Path(type_name): Path<Stri
             "no live contract or event for this type",
         );
     }
-    fresh_json(view)
+    fresh_json(view.with_addon(s.router.catalog_addon()))
 }
 
 async fn api_settings(State(s): State<HttpState>) -> Response {

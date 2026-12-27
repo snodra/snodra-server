@@ -1,0 +1,827 @@
+//! The hub with the snodra-catalog add-on: a fake add-on (a client registering the reserved
+//! `snodra.catalog.*` types as service `snodra-catalog`) checks and records the registrations the
+//! hub sees, holds the lifecycle the hub caches, and the hub enforces it and sends `Notice`s.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use common::catalog::{self, Answer, FakeCatalog, defaults, no_lifecycle, verdicts};
+use common::{FakeClient, Spec, TempDir, acl_entry, auth_config, http_get, start_hub_with_http};
+use serde_json::{Value, json};
+use snodra_server::auth::AuthMode;
+use snodra_server::config::Config;
+use snodra_server::proto::catalog_client::CatalogClient;
+use snodra_server::proto::{
+    ClientMessage, CompatibilityVerdict, ContractLifecycle, Credentials, ErrorCode, EventContract,
+    ListCatalogRequest, Notice, NoticeKind, Register, RequestKind, ServerMessage, client_message,
+    credentials, server_message,
+};
+use tonic::Code;
+use tonic::transport::Endpoint;
+
+const PLACE: &str = "orders.PlaceOrder";
+const PLACED: &str = "orders.OrderPlaced";
+
+fn config() -> Config {
+    Config {
+        otlp_endpoint: None,
+        catalog_refresh: Duration::from_millis(100),
+        ..Config::default()
+    }
+}
+
+/// A hub with the dashboard API on an ephemeral port: `(grpc, http)`.
+async fn hub(config: Config) -> (SocketAddr, SocketAddr) {
+    let (grpc, http) = start_hub_with_http(Config {
+        http_listen: Some("127.0.0.1:0".parse().unwrap()),
+        ..config
+    })
+    .await;
+    (grpc, http.unwrap())
+}
+
+/// A `Register` of `service` handling [`PLACE`] and consuming [`PLACED`].
+fn orders(instance_id: &str, service: &str, token: Option<&str>) -> Register {
+    let mut reg = Spec {
+        service,
+        commands: vec![PLACE],
+        token,
+        ..Spec::default()
+    }
+    .register(instance_id);
+    reg.event_contracts = vec![EventContract {
+        r#type: PLACED.into(),
+        payload_version: 1,
+        payload_schema: br#"{"type":"object"}"#.to_vec(),
+        schema_override: true,
+    }];
+    reg
+}
+
+async fn register_orders(addr: SocketAddr) -> FakeClient {
+    let c = FakeClient::connect(addr).await;
+    c.send_raw_register(orders(&c.instance_id, "orders", None))
+        .await;
+    c
+}
+
+/// The next message that is not a heartbeat echo.
+async fn next(c: &mut FakeClient) -> Result<ServerMessage, tonic::Status> {
+    loop {
+        match c.next_within(Duration::from_secs(5)).await {
+            Some(Ok(ServerMessage {
+                message: Some(server_message::Message::Heartbeat(_)),
+            })) => continue,
+            Some(other) => return other,
+            None => panic!("the stream ended"),
+        }
+    }
+}
+
+async fn expect_notice(c: &mut FakeClient) -> Notice {
+    match next(c).await {
+        Ok(ServerMessage {
+            message: Some(server_message::Message::Notice(n)),
+        }) => n,
+        other => panic!("expected a Notice, got {other:?}"),
+    }
+}
+
+/// The `addon` of `GET /api/v1/catalog`.
+async fn addon_view(http: SocketAddr) -> Value {
+    let (status, body) = http_get(http, "/api/v1/catalog").await;
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str::<Value>(&body).unwrap()["addon"].clone()
+}
+
+/// Waits (5 s at most) until the dashboard reports the add-on `state`.
+async fn wait_for_state(http: SocketAddr, state: &str) {
+    for _ in 0..500 {
+        if addon_view(http).await["state"] == state {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the add-on never became {state}: {}",
+        addon_view(http).await
+    );
+}
+
+/// The fake's answer to `Lifecycle` with `entries`.
+fn lifecycle(entries: Value) -> Value {
+    json!({"entries": entries, "policies": [], "at": "2026-12-27T00:00:00Z"})
+}
+
+fn place_entry(state: &str, message: &str, retire_at: Option<&str>) -> Value {
+    json!({"type": PLACE, "kind": "command", "payloadVersion": 1, "responseVersion": 1,
+        "lifecycle": state, "message": message, "retireAt": retire_at})
+}
+
+/// Waits until the hub has read the fake's lifecycle `n` times and taken the answer in.
+async fn wait_for_lifecycle(fake: &FakeCatalog, n: usize) {
+    fake.wait_for(catalog::LIFECYCLE, n).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+/// A client request (no reply wanted) of `type_name` with `kind`.
+fn request(id: &str, kind: RequestKind, type_name: &str, payload: Value) -> ClientMessage {
+    let mut msg = FakeClient::request(id, kind, type_name, "", 3000);
+    if let Some(client_message::Message::Request(r)) = &mut msg.message {
+        r.payload = payload.to_string().into_bytes();
+    }
+    msg
+}
+
+#[tokio::test]
+async fn register_is_checked_and_recorded() {
+    let (addr, _http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+
+    let checks = fake.wait_for(catalog::CHECK, 1).await;
+    let asked = checks[0]["contracts"].as_array().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let command = asked.iter().find(|c| c["kind"] == "command").unwrap();
+    assert_eq!(
+        (
+            &command["type"],
+            &command["payloadVersion"],
+            &command["responseVersion"]
+        ),
+        (&json!(PLACE), &json!(1), &json!(1))
+    );
+    assert_eq!(command["payloadSchema"], json!({"p": 1}));
+    assert_eq!(command["responseSchema"], json!({"r": 1}));
+    assert_eq!(command["service"], "orders");
+    assert_eq!(command["instance"], pod.instance_id.as_str());
+    assert_eq!(command["schemaOverride"], false);
+    let event = asked.iter().find(|c| c["kind"] == "event").unwrap();
+    assert_eq!(
+        (&event["type"], &event["responseVersion"]),
+        (&json!(PLACED), &json!(0))
+    );
+    assert_eq!(event["responseSchema"], Value::Null);
+    assert_eq!(event["schemaOverride"], true);
+
+    let records = fake.wait_for(catalog::RECORD, 1).await;
+    let record = &records[0];
+    assert_eq!(record["contracts"].as_array().unwrap().len(), 2);
+    assert_eq!(record["verdicts"], json!(["new", "new"]));
+    assert_eq!(record["unchecked"], false);
+    assert!(record["hubId"].as_str().is_some_and(|h| !h.is_empty()));
+    assert!(record["at"].as_str().unwrap().ends_with('Z'));
+    // A new or compatible contract gets no notice.
+    assert!(pod.silent_for(Duration::from_millis(200)).await);
+
+    // A second pod with the same documents is not checked again, only recorded.
+    let mut second = register_orders(addr).await;
+    second.expect_ack().await;
+    let records = fake.wait_for(catalog::RECORD, 2).await;
+    assert_eq!(fake.of(catalog::CHECK).len(), 1, "checked once");
+    assert_eq!(records[1]["verdicts"], json!([]));
+    assert_eq!(
+        records[1]["contracts"][0]["instance"],
+        second.instance_id.as_str()
+    );
+}
+
+#[tokio::test]
+async fn incompatible_warn_accepts_and_sends_notice() {
+    let (addr, http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Json(verdicts(
+            r,
+            "incompatible",
+            &["payload: /properties/id was removed"],
+            "warn",
+        )),
+        _ => defaults(t, r),
+    })
+    .await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    let first = expect_notice(&mut pod).await;
+    let second = expect_notice(&mut pod).await;
+    for n in [&first, &second] {
+        assert_eq!(n.kind, NoticeKind::Incompatible as i32);
+        assert!(n.message.contains("incompatible"), "{}", n.message);
+        assert!(
+            n.message.contains("/properties/id was removed"),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("BACKWARD"), "{}", n.message);
+    }
+    let command = [&first, &second]
+        .into_iter()
+        .find(|n| !n.event)
+        .expect("a notice for the command");
+    assert_eq!(
+        (
+            command.r#type.as_str(),
+            command.payload_version,
+            command.response_version
+        ),
+        (PLACE, 1, 1)
+    );
+    // Accepted: the pod keeps its session, and the record carries the verdicts.
+    let records = fake.wait_for(catalog::RECORD, 1).await;
+    assert_eq!(
+        records[0]["verdicts"],
+        json!(["incompatible", "incompatible"])
+    );
+    // The dashboard shows the last check.
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    let entry = &view["entries"][0];
+    assert_eq!(entry["lastCheck"]["verdict"], "incompatible");
+    assert_eq!(
+        entry["lastCheck"]["reasons"],
+        json!(["payload: /properties/id was removed"])
+    );
+    assert_eq!(entry["lifecycle"], "active");
+    assert_eq!(view["events"][0]["lastCheck"]["verdict"], "incompatible");
+    assert!(pod.silent_for(Duration::from_millis(200)).await);
+}
+
+#[tokio::test]
+async fn incompatible_refuse_refuses_register() {
+    let (addr, _http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Json(verdicts(
+            r,
+            "incompatible",
+            &["payload: /properties/id was removed"],
+            "refuse",
+        )),
+        _ => defaults(t, r),
+    })
+    .await;
+    let mut pod = register_orders(addr).await;
+    let status = pod.expect_closed().await;
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains(PLACE), "{}", status.message());
+    assert!(
+        status.message().contains("/properties/id was removed"),
+        "{}",
+        status.message()
+    );
+    // Refused: nothing is recorded.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fake.of(catalog::RECORD).is_empty());
+}
+
+#[tokio::test]
+async fn retired_contract_refused_even_when_live_on_this_hub() {
+    let (addr, http) = hub(config()).await;
+    let retired = Arc::new(AtomicBool::new(false));
+    let fake = {
+        let retired = Arc::clone(&retired);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::LIFECYCLE if retired.load(Ordering::SeqCst) => Answer::Json(lifecycle(json!(
+                [place_entry("retired", "use orders.PlaceOrder v2", None)]
+            ))),
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let mut live = register_orders(addr).await;
+    live.expect_ack().await;
+    let reads = fake.wait_for(catalog::LIFECYCLE, 1).await.len();
+
+    retired.store(true, Ordering::SeqCst);
+    wait_for_lifecycle(&fake, reads + 1).await;
+    // The same documents as the live pod: no check is asked, the cache refuses it.
+    let checks = fake.of(catalog::CHECK).len();
+    let mut late = register_orders(addr).await;
+    let status = late.expect_closed().await;
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains("retired"), "{}", status.message());
+    assert!(status.message().contains(PLACE), "{}", status.message());
+    assert!(
+        status.message().contains("use orders.PlaceOrder v2"),
+        "{}",
+        status.message()
+    );
+    assert_eq!(fake.of(catalog::CHECK).len(), checks);
+    // The live pod keeps serving, and the page shows the retirement.
+    assert!(live.silent_for(Duration::from_millis(200)).await);
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["entries"][0]["lifecycle"], "retired");
+    assert_eq!(view["entries"][0]["instances"], json!([live.instance_id]));
+}
+
+#[tokio::test]
+async fn check_timeout_accepts_unchecked() {
+    let (addr, http) = hub(Config {
+        catalog_check_timeout: Duration::from_millis(300),
+        ..config()
+    })
+    .await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Silent,
+        _ => defaults(t, r),
+    })
+    .await;
+    let started = Instant::now();
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    fake.wait_for(catalog::CHECK, 1).await;
+    // No notice for an unchecked registration; the page counts it.
+    assert!(pod.silent_for(Duration::from_millis(200)).await);
+    let addon = addon_view(http).await;
+    assert_eq!(addon["state"], "live");
+    assert_eq!(addon["uncheckedRegistrations"], 1);
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["entries"][0]["lastCheck"]["verdict"], "unchecked");
+    assert_eq!(view["entries"][0]["lastCheck"]["checkedAt"], Value::Null);
+}
+
+#[tokio::test]
+async fn addon_absent_accepts_without_notice_and_reports_absent() {
+    let (addr, http) = hub(config()).await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    assert!(pod.silent_for(Duration::from_millis(200)).await);
+    let addon = addon_view(http).await;
+    assert_eq!(addon["state"], "absent");
+    assert_eq!(addon["uncheckedRegistrations"], 0);
+}
+
+#[tokio::test]
+async fn addon_lost_reports_lost_and_counts_unchecked() {
+    let (addr, http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    wait_for_state(http, "live").await;
+    fake.disconnect();
+    wait_for_state(http, "lost").await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    assert!(pod.silent_for(Duration::from_millis(200)).await);
+    let addon = addon_view(http).await;
+    assert_eq!(addon["state"], "lost");
+    assert_eq!(addon["uncheckedRegistrations"], 1);
+    // A pod that leaves is no longer waiting for a check once the add-on is back.
+    drop(pod);
+}
+
+#[tokio::test]
+async fn unchecked_registrations_are_checked_and_recorded_when_addon_returns() {
+    let (addr, http) = hub(config()).await;
+    let first = FakeCatalog::start(addr, defaults).await;
+    wait_for_state(http, "live").await;
+    first.disconnect();
+    wait_for_state(http, "lost").await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 1);
+
+    // The add-on is back and finds the registration incompatible.
+    let second = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Json(verdicts(
+            r,
+            "incompatible",
+            &["response: /properties/total changed type"],
+            "refuse",
+        )),
+        _ => defaults(t, r),
+    })
+    .await;
+    let records = second.wait_for(catalog::RECORD, 1).await;
+    assert_eq!(
+        records[0]["verdicts"],
+        json!(["incompatible", "incompatible"])
+    );
+    assert_eq!(
+        records[0]["contracts"][0]["instance"],
+        pod.instance_id.as_str()
+    );
+    // The pod is told and keeps its session, even under `refuse`.
+    let notice = expect_notice(&mut pod).await;
+    assert_eq!(notice.kind, NoticeKind::Incompatible as i32);
+    assert!(
+        notice.message.contains("/properties/total changed type"),
+        "{}",
+        notice.message
+    );
+    expect_notice(&mut pod).await;
+    assert!(pod.silent_for(Duration::from_millis(200)).await);
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 0);
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["entries"][0]["lastCheck"]["verdict"], "incompatible");
+}
+
+#[tokio::test]
+async fn deprecated_send_gets_one_notice_per_hour() {
+    let (addr, http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::LIFECYCLE => Answer::Json(lifecycle(json!([place_entry(
+            "deprecated",
+            "move to v2",
+            Some("2099-01-01T00:00:00Z")
+        )]))),
+        _ => defaults(t, r),
+    })
+    .await;
+    wait_for_lifecycle(&fake, 1).await;
+
+    // Registering a deprecated contract: one notice, after the ack.
+    let mut handler = register_orders(addr).await;
+    handler.expect_ack().await;
+    let n = expect_notice(&mut handler).await;
+    assert_eq!(n.kind, NoticeKind::Deprecated as i32);
+    assert_eq!((n.r#type.as_str(), n.event), (PLACE, false));
+    assert!(n.message.contains("move to v2"), "{}", n.message);
+    assert_eq!(n.retire_at_ms, 4_070_908_800_000);
+    let handler_task = tokio::spawn(async move {
+        loop {
+            match handler.next_within(Duration::from_secs(30)).await {
+                Some(Ok(ServerMessage {
+                    message: Some(server_message::Message::Request(r)),
+                })) => {
+                    let _ = handler.tx.send(FakeClient::reply_ok(&r.id, b"{}")).await;
+                    let _ = handler
+                        .tx
+                        .send(ClientMessage {
+                            message: Some(client_message::Message::Permits(
+                                snodra_server::proto::Permits { count: 1, grant: 0 },
+                            )),
+                        })
+                        .await;
+                }
+                Some(Ok(_)) => continue,
+                _ => return,
+            }
+        }
+    });
+
+    // A sender: routed as usual, one notice for any number of sends.
+    let mut sender = FakeClient::register(addr, "billing", &[], &[]).await;
+    let mut notices = 0;
+    for i in 0..3 {
+        let id = format!("r{i}");
+        sender
+            .tx
+            .send(request(&id, RequestKind::Command, PLACE, json!({})))
+            .await
+            .unwrap();
+        loop {
+            match next(&mut sender).await.unwrap().message {
+                Some(server_message::Message::Notice(n)) => {
+                    assert_eq!(n.kind, NoticeKind::Deprecated as i32);
+                    assert!(n.message.contains("move to v2"), "{}", n.message);
+                    notices += 1;
+                }
+                Some(server_message::Message::Reply(r)) => {
+                    assert_eq!(r.request_id, id);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    assert_eq!(notices, 1);
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["entries"][0]["lifecycle"], "deprecated");
+    assert_eq!(view["entries"][0]["deprecationMessage"], "move to v2");
+    assert_eq!(view["entries"][0]["retireAt"], "2099-01-01T00:00:00.000Z");
+    handler_task.abort();
+}
+
+#[tokio::test]
+async fn only_snodra_catalog_may_register_the_namespace() {
+    // With access control off: by service name.
+    let (addr, _http) = hub(config()).await;
+    let mut impostor = FakeClient::register_no_wait(addr, "orders", &[], &[catalog::CHECK]).await;
+    let status = impostor.expect_closed().await;
+    assert_eq!(status.code(), Code::PermissionDenied);
+    assert!(
+        status.message().contains("snodra.catalog."),
+        "{}",
+        status.message()
+    );
+    let mut ok = FakeClient::register(addr, catalog::SERVICE, &[], &[catalog::CHECK]).await;
+    assert!(ok.silent_for(Duration::from_millis(100)).await);
+
+    // Under access control: the add-on's entry needs `catalog = true`.
+    let dir = TempDir::new();
+    let entry = |token: &str, extra: &str| {
+        format!(
+            "[[token]]\ntoken_sha256 = \"{}\"\nservice = \"snodra-catalog\"\nhandle = [\"*\"]\n{extra}\n\n",
+            snodra_server::auth::hash_token(token)
+        )
+    };
+    let acl = dir.write(
+        "acl.toml",
+        &format!(
+            "{}{}",
+            entry("tok-with", "catalog = true"),
+            entry("tok-without", "")
+        ),
+    );
+    let (addr, _http) = hub(Config {
+        catalog_refresh: Duration::from_millis(100),
+        http_listen: Some("127.0.0.1:0".parse().unwrap()),
+        ..auth_config(AuthMode::Enforce, &acl)
+    })
+    .await;
+    let spec = |token| Spec {
+        service: catalog::SERVICE,
+        queries: catalog::QUERIES.to_vec(),
+        commands: catalog::COMMANDS.to_vec(),
+        token: Some(token),
+        ..Spec::default()
+    };
+    let mut without = FakeClient::register_spec(addr, &spec("tok-without")).await;
+    let status = without.expect_closed().await;
+    assert_eq!(status.code(), Code::PermissionDenied);
+    assert!(
+        status.message().contains("catalog right"),
+        "{}",
+        status.message()
+    );
+    let mut with = FakeClient::register_spec(addr, &spec("tok-with")).await;
+    with.expect_ack().await;
+}
+
+#[tokio::test]
+async fn external_record_is_refused() {
+    let (addr, _http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    let mut client = FakeClient::register(addr, "orders-tool", &[], &[]).await;
+    let record = json!({"hubId": "forged", "at": "2026-12-27T00:00:00Z", "contracts": []});
+    client
+        .tx
+        .send(request("r1", RequestKind::Command, catalog::RECORD, record))
+        .await
+        .unwrap();
+    let error = client.expect_error().await;
+    assert_eq!(error.code, ErrorCode::PermissionDenied as i32);
+    assert!(error.message.contains("hub only"), "{}", error.message);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        fake.of(catalog::RECORD).is_empty(),
+        "never reached the add-on"
+    );
+}
+
+#[tokio::test]
+async fn catalog_types_are_sent_by_the_rights_access_control_gives() {
+    let dir = TempDir::new();
+    let mut text = acl_entry("tok-ci", "ci", &[], &[]);
+    text.push_str(&format!(
+        "[[token]]\ntoken_sha256 = \"{}\"\nservice = \"admin\"\ncatalog-admin = true\n\n",
+        snodra_server::auth::hash_token("tok-admin")
+    ));
+    text.push_str(&format!(
+        "[[token]]\ntoken_sha256 = \"{}\"\nservice = \"snodra-catalog\"\ncatalog = true\n\n",
+        snodra_server::auth::hash_token("tok-catalog")
+    ));
+    let acl = dir.write("acl.toml", &text);
+    let (addr, _http) = hub(Config {
+        catalog_refresh: Duration::from_millis(100),
+        ..auth_config(AuthMode::Enforce, &acl)
+    })
+    .await;
+    let addon = FakeClient::register_spec(
+        addr,
+        &Spec {
+            service: catalog::SERVICE,
+            queries: catalog::QUERIES.to_vec(),
+            commands: catalog::COMMANDS.to_vec(),
+            token: Some("tok-catalog"),
+            ..Spec::default()
+        },
+    )
+    .await;
+    let mut addon = addon;
+    addon.expect_ack().await;
+    let fake = FakeCatalog::run(addon, defaults);
+
+    let client = |service: &'static str, token: &'static str| async move {
+        let mut c = FakeClient::register_spec(
+            addr,
+            &Spec {
+                service,
+                token: Some(token),
+                ..Spec::default()
+            },
+        )
+        .await;
+        c.expect_ack().await;
+        c
+    };
+    // Any authenticated client may read: Check without any send pattern.
+    let mut ci = client("ci", "tok-ci").await;
+    let check = json!({"contracts": []});
+    ci.tx
+        .send(request("c1", RequestKind::Query, catalog::CHECK, check))
+        .await
+        .unwrap();
+    match next(&mut ci).await.unwrap().message {
+        Some(server_message::Message::Reply(r)) => assert_eq!(r.request_id, "c1"),
+        other => panic!("expected the add-on's answer, got {other:?}"),
+    }
+    // Audit and the admin commands need catalog-admin.
+    for (id, kind, t) in [
+        ("a1", RequestKind::Query, catalog::AUDIT),
+        ("a2", RequestKind::Command, catalog::RETIRE),
+    ] {
+        ci.tx.send(request(id, kind, t, json!({}))).await.unwrap();
+        let e = ci.expect_error().await;
+        assert_eq!(e.code, ErrorCode::PermissionDenied as i32, "{t}");
+        assert!(e.message.contains("catalog-admin"), "{}", e.message);
+    }
+    let mut admin = client("admin", "tok-admin").await;
+    admin
+        .tx
+        .send(request(
+            "s1",
+            RequestKind::Command,
+            catalog::SET_POLICY,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    match next(&mut admin).await.unwrap().message {
+        Some(server_message::Message::Reply(r)) => assert_eq!(r.request_id, "s1"),
+        other => panic!("expected the add-on's answer, got {other:?}"),
+    }
+    // Record stays the hub's, even for an admin.
+    admin
+        .tx
+        .send(request(
+            "x1",
+            RequestKind::Command,
+            catalog::RECORD,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin.expect_error().await.code,
+        ErrorCode::PermissionDenied as i32
+    );
+    assert_eq!(fake.of(catalog::CHECK).len(), 1);
+    assert_eq!(fake.of(catalog::SET_POLICY).len(), 1);
+    assert!(fake.of(catalog::AUDIT).is_empty());
+    assert!(fake.of(catalog::RETIRE).is_empty());
+}
+
+#[tokio::test]
+async fn the_grpc_catalogue_carries_the_last_check_and_the_lifecycle() {
+    let (addr, _http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Json(verdicts(r, "cannot-prove", &["payload: $ref"], "warn")),
+        catalog::LIFECYCLE => Answer::Json(lifecycle(json!([place_entry(
+            "deprecated",
+            "move to v2",
+            None
+        )]))),
+        _ => defaults(t, r),
+    })
+    .await;
+    wait_for_lifecycle(&fake, 1).await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let list = CatalogClient::new(channel)
+        .list(ListCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let entry = list.entries.iter().find(|e| e.r#type == PLACE).unwrap();
+    assert_eq!(entry.lifecycle, ContractLifecycle::Deprecated as i32);
+    assert_eq!(entry.deprecation_message, "move to v2");
+    let check = entry.last_check.as_ref().expect("a last check");
+    assert_eq!(check.verdict, CompatibilityVerdict::CannotProve as i32);
+    assert_eq!(check.reasons, ["payload: $ref"]);
+    assert!(check.checked_at_ms > 0);
+    // `cannot-prove` is accepted without an incompatible notice; the deprecation is told.
+    let n = expect_notice(&mut pod).await;
+    assert_eq!(n.kind, NoticeKind::Deprecated as i32);
+    assert!(pod.silent_for(Duration::from_millis(200)).await);
+}
+
+#[tokio::test]
+async fn a_lifecycle_answer_the_hub_cannot_read_keeps_the_last_cache() {
+    let (addr, http) = hub(config()).await;
+    let broken = Arc::new(AtomicBool::new(false));
+    let fake = {
+        let broken = Arc::clone(&broken);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::LIFECYCLE if broken.load(Ordering::SeqCst) => {
+                Answer::Json(json!({"garbage": true}))
+            }
+            catalog::LIFECYCLE => Answer::Json(lifecycle(json!([place_entry(
+                "deprecated",
+                "move to v2",
+                None
+            )]))),
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let reads = fake.wait_for(catalog::LIFECYCLE, 1).await.len();
+    broken.store(true, Ordering::SeqCst);
+    wait_for_lifecycle(&fake, reads + 2).await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    assert_eq!(
+        expect_notice(&mut pod).await.kind,
+        NoticeKind::Deprecated as i32
+    );
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["entries"][0]["lifecycle"], "deprecated");
+    let _ = no_lifecycle();
+}
+
+#[tokio::test]
+async fn credentials_are_never_sent_to_the_add_on() {
+    let (addr, _http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    let c = FakeClient::connect(addr).await;
+    let mut reg = orders(&c.instance_id, "orders", None);
+    reg.credentials = Some(Credentials {
+        kind: Some(credentials::Kind::Token("s3cret-token".into())),
+    });
+    c.send_raw_register(reg).await;
+    let mut c = c;
+    c.expect_ack().await;
+    fake.wait_for(catalog::RECORD, 1).await;
+    for seen in fake.seen() {
+        assert!(!seen.request.to_string().contains("s3cret-token"));
+    }
+}
+
+#[tokio::test]
+async fn required_mode_refuses_until_addon_connects() {
+    let (addr, _http) = hub(Config {
+        catalog_addon: snodra_server::config::AddonMode::Required,
+        catalog_check_timeout: Duration::from_millis(300),
+        ..config()
+    })
+    .await;
+    let mut early = register_orders(addr).await;
+    let status = early.expect_closed().await;
+    assert_eq!(status.code(), Code::Unavailable);
+    assert!(
+        status.message().contains("snodra-catalog"),
+        "{}",
+        status.message()
+    );
+    let silent = Arc::new(AtomicBool::new(false));
+    let _fake = {
+        let silent = Arc::clone(&silent);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::CHECK if silent.load(Ordering::SeqCst) => Answer::Silent,
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let mut late = register_orders(addr).await;
+    late.expect_ack().await;
+    // A check the add-on does not answer in time refuses too.
+    silent.store(true, Ordering::SeqCst);
+    let c = FakeClient::connect(addr).await;
+    let mut reg = orders(&c.instance_id, "billing", None);
+    reg.command_types = vec!["billing.Charge".into()];
+    reg.contracts[0].r#type = "billing.Charge".into();
+    reg.event_contracts.clear();
+    c.send_raw_register(reg).await;
+    let mut c = c;
+    assert_eq!(c.expect_closed().await.code(), Code::Unavailable);
+}
+
+#[tokio::test]
+async fn required_mode_lets_the_addons_register_first() {
+    let (addr, _http) = hub(Config {
+        catalog_addon: snodra_server::config::AddonMode::Required,
+        ..config()
+    })
+    .await;
+    let mut browser =
+        FakeClient::register_no_wait(addr, "snodra-event-browser", &[], &["snodra.events.Search"])
+            .await;
+    browser.expect_ack().await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    assert!(fake.of(catalog::CHECK).is_empty());
+}

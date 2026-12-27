@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod browser;
+pub mod catalog;
 pub mod control;
 
 use std::net::SocketAddr;

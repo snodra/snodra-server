@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::catalog::{Contract, EventEntry};
+use crate::catalog_addon::{CatalogAddon, LastCheck, SubjectKey};
 use crate::proto::ContractKind;
 use crate::registry::{ConflictingContract, SchemaConflict};
 use crate::topology::ClockAnchor;
@@ -35,6 +36,74 @@ pub struct EntryView {
     /// When the last of them was routed, RFC 3339 in UTC with milliseconds; `null` before the
     /// first.
     pub last_routed_at: Option<String>,
+    #[serde(flatten)]
+    pub lifecycle: LifecycleView,
+}
+
+/// What the snodra-catalog add-on says about one contract, from the hub's caches.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecycleView {
+    /// `active`, `deprecated` or `retired` (a deprecation past its retirement date); `active`
+    /// without the add-on.
+    pub lifecycle: &'static str,
+    pub deprecation_message: Option<String>,
+    /// RFC 3339; `null` without a retirement date.
+    pub retire_at: Option<String>,
+    /// The add-on's last compatibility check of this contract on this hub; `null` when it was
+    /// never checked here.
+    pub last_check: Option<LastCheckView>,
+}
+
+impl Default for LifecycleView {
+    fn default() -> Self {
+        Self {
+            lifecycle: "active",
+            deprecation_message: None,
+            retire_at: None,
+            last_check: None,
+        }
+    }
+}
+
+impl LifecycleView {
+    fn of(addon: &CatalogAddon, key: SubjectKey) -> Self {
+        let now = SystemTime::now();
+        let last_check = addon.last_check(&key).map(|c| LastCheckView::of(&c));
+        match addon.lifecycle(&key) {
+            Some(info) => Self {
+                lifecycle: info.state_at(now).as_str(),
+                deprecation_message: info.message.clone(),
+                retire_at: info.retire_at.map(rfc3339),
+                last_check,
+            },
+            None => Self {
+                last_check,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// One compatibility check.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastCheckView {
+    /// `unchecked`, `compatible`, `incompatible`, `cannot-prove`, `content-changed` or `new`.
+    pub verdict: &'static str,
+    pub reasons: Vec<String>,
+    /// RFC 3339; `null` when unchecked.
+    pub checked_at: Option<String>,
+}
+
+impl LastCheckView {
+    fn of(c: &LastCheck) -> Self {
+        Self {
+            verdict: c.verdict_str(),
+            reasons: c.reasons.clone(),
+            checked_at: c.checked_at.map(rfc3339),
+        }
+    }
 }
 
 /// One event contract.
@@ -50,6 +119,8 @@ pub struct EventView {
     pub schema_override: bool,
     pub services: Vec<String>,
     pub instances: Vec<String>,
+    #[serde(flatten)]
+    pub lifecycle: LifecycleView,
 }
 
 /// One recent refusal of a `Register` whose contract clashed with a live one of a different
@@ -184,6 +255,7 @@ impl CatalogView {
                 instances: c.instances.iter().cloned().collect(),
                 requests_routed: c.requests_routed,
                 last_routed_at: c.last_routed_at.map(rfc3339),
+                lifecycle: LifecycleView::default(),
             })
             .collect();
         entries.sort_by(|a, b| {
@@ -203,6 +275,7 @@ impl CatalogView {
                 schema_override: e.schema_override,
                 services: e.services.iter().cloned().collect(),
                 instances: e.instances.iter().cloned().collect(),
+                lifecycle: LifecycleView::default(),
             })
             .collect();
         events.sort_by(|a, b| (&a.type_name, a.version).cmp(&(&b.type_name, b.version)));
@@ -224,6 +297,35 @@ impl CatalogView {
             conflicts: Vec::new(),
             addon: AddonView::absent(),
         }
+    }
+
+    /// The view with what the snodra-catalog add-on's caches say: its state, the registrations
+    /// accepted unchecked, and each entry's lifecycle and last check.
+    pub fn with_addon(mut self, addon: &CatalogAddon) -> Self {
+        self.addon = AddonView {
+            state: addon.state().as_str(),
+            unchecked_registrations: addon.unchecked_registrations(),
+        };
+        for e in &mut self.entries {
+            e.lifecycle = LifecycleView::of(
+                addon,
+                SubjectKey::Contract(crate::catalog::ContractKey {
+                    type_name: e.type_name.clone(),
+                    payload_version: e.payload_version,
+                    response_version: e.response_version,
+                }),
+            );
+        }
+        for e in &mut self.events {
+            e.lifecycle = LifecycleView::of(
+                addon,
+                SubjectKey::Event(crate::catalog::EventKey {
+                    type_name: e.type_name.clone(),
+                    payload_version: e.version,
+                }),
+            );
+        }
+        self
     }
 
     /// The view with its recent schema conflicts.

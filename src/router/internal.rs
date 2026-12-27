@@ -183,6 +183,37 @@ impl Router {
         }
     }
 
+    /// Sends command `type_name` to its handler and waits for its answer, like
+    /// [`Router::query_internal`]; the reply's payload is not read.
+    pub async fn command_internal(
+        self: &Arc<Self>,
+        type_name: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+        headers: HashMap<String, String>,
+    ) -> Result<(), RouteError> {
+        let mut sender = InternalSender::open(self, 2);
+        let id = uuid::Uuid::new_v4().to_string();
+        sender.route(Request {
+            id: id.clone(),
+            kind: RequestKind::Command as i32,
+            r#type: type_name.to_string(),
+            payload,
+            headers,
+            timeout_ms: timeout_ms(timeout),
+            mode: RequestMode::Unary as i32,
+            ..Request::default()
+        });
+        match sender.next(&id).await {
+            Some(server_message::Message::Reply(r)) => match r.result {
+                Some(reply::Result::Error(e)) => Err(RouteError::from_proto(e)),
+                Some(reply::Result::Payload(_)) | None => Ok(()),
+            },
+            Some(server_message::Message::Error(e)) => Err(RouteError::from_proto(e)),
+            _ => Err(RouteError::session_closed()),
+        }
+    }
+
     /// Opens streaming query `type_name` with `credit` (0: the default of a client's stream; at
     /// most [`MAX_INTERNAL_STREAM_CREDIT`]): its parts arrive on the receiver in order, then the
     /// channel closes, after an `Err` when the stream failed (the router's error, such as

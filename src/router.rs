@@ -62,7 +62,8 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use crate::auth::{AuthMode, Authorizer};
-use crate::catalog::{Usage, versions_label};
+use crate::catalog::{ContractKey, Usage, versions_label};
+use crate::catalog_addon::CatalogAddon;
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::control::{Control, Timeouts};
@@ -588,6 +589,8 @@ pub struct Router {
     edges: Option<EdgeStats>,
     /// Processor control: its requests in flight end with the sessions they went to.
     control: Arc<Control>,
+    /// The snodra-catalog add-on's caches: the request path asks it for deprecation notices.
+    catalog_addon: Arc<CatalogAddon>,
 }
 
 pub fn error_message(
@@ -765,10 +768,17 @@ impl Router {
             Arc::clone(&metrics),
             Timeouts::from_config(&config),
         );
+        let catalog_addon = CatalogAddon::new(
+            Arc::clone(&registry),
+            Arc::clone(&sessions),
+            Arc::clone(&config),
+            Arc::clone(&metrics),
+        );
         Arc::new(Self {
             registry,
             sessions,
             control,
+            catalog_addon,
             pending: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
             queued_bytes: TotalBytes::new(config.queue_bytes_total),
@@ -789,6 +799,11 @@ impl Router {
     /// The processor control plane.
     pub fn control(&self) -> &Arc<Control> {
         &self.control
+    }
+
+    /// The snodra-catalog add-on's caches (presence, lifecycle, last checks, queues).
+    pub fn catalog_addon(&self) -> &Arc<CatalogAddon> {
+        &self.catalog_addon
     }
 
     /// Counts a request that reached its terminal state on its `(sender service, type)` edge.
@@ -1245,6 +1260,40 @@ impl Router {
             );
             return;
         }
+        // `snodra.catalog.Record` is the hub's own, whatever the mode: a client's is refused.
+        if crate::auth::is_catalog_type(&type_name)
+            && crate::auth::catalog_send(&type_name) == crate::auth::CatalogSend::Hub
+            && sender_service != Some(HUB_SERVICE)
+        {
+            self.record_rejected_mode(
+                ctx,
+                sender_service,
+                req_kind,
+                &type_name,
+                Outcome::Denied,
+                mode_label(req.mode),
+            );
+            record_outcome(&span, Outcome::Denied);
+            log_outcome(
+                &id,
+                &type_name,
+                Some(req_kind),
+                sender,
+                None,
+                Outcome::Denied,
+                false,
+            );
+            self.send_to(
+                ctx,
+                sender,
+                error_message(
+                    &id,
+                    ErrorCode::PermissionDenied,
+                    format!("type {type_name} is sent by the hub only"),
+                ),
+            );
+            return;
+        }
         // Without the catalogue the version headers mean nothing: they are not even validated.
         let versions = match self.versions_of(&req.headers) {
             Ok(versions) => versions,
@@ -1275,6 +1324,22 @@ impl Router {
                 return;
             }
         };
+        // A deprecated contract is routed as usual; its sender gets a notice (throttled).
+        if let Some(info) = sender_info
+            .as_ref()
+            .filter(|i| i.service != HUB_SERVICE && self.catalog_addon.has_lifecycle())
+        {
+            self.catalog_addon.note_send(
+                ctx,
+                sender,
+                info.token,
+                ContractKey {
+                    type_name: type_name.clone(),
+                    payload_version: versions.0,
+                    response_version: versions.1,
+                },
+            );
+        }
         if req.mode != RequestMode::Unary as i32 {
             self.route_mode(ctx, sender, req, req_kind, sender_info, span);
             return;

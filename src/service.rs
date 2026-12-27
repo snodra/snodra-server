@@ -29,6 +29,7 @@ use crate::auth::{
     RefreshGate,
 };
 use crate::catalog::{CatalogError, ContractKey, EventKey, canonical_json};
+use crate::catalog_addon::RegistrationCheck;
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::mtls::PeerCertificate;
@@ -306,6 +307,30 @@ fn registration(catalog: bool, reg: &Register) -> Result<RegisteredTypes, Refusa
     })
 }
 
+/// Refuses a `Register` that handles a type of the catalogue add-on's reserved namespace from any
+/// service but `snodra-catalog`, whatever the access-control mode.
+fn reserved_namespace(catalog: bool, reg: &Register) -> Result<(), Refusal> {
+    if reg.service_name == crate::auth::CATALOG_SERVICE {
+        return Ok(());
+    }
+    match handled_types(catalog, reg)
+        .into_iter()
+        .find(|t| crate::auth::is_catalog_type(t))
+    {
+        Some(t) => Err(Refusal::new(
+            "reserved_namespace",
+            Status::permission_denied(format!(
+                "service {} may not handle {}: {}* types are the {} add-on's",
+                crate::auth::clip(&reg.service_name),
+                crate::auth::clip(&t),
+                crate::auth::CATALOG_NAMESPACE,
+                crate::auth::CATALOG_SERVICE
+            )),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Response stream; dropping it (the client went away, or hyper finished the body) cancels the
 /// stream task.
 struct ResponseStream {
@@ -503,6 +528,38 @@ impl StreamCtx {
         Some(first.to_status())
     }
 
+    /// Asks the snodra-catalog add-on about a `Register` before it is recorded (see
+    /// [`crate::catalog_addon::CatalogAddon::check_registration`]); `Err` refuses it, already
+    /// logged and counted.
+    async fn catalog_check(
+        &self,
+        reg: &Register,
+        types: &RegisteredTypes,
+    ) -> Result<RegistrationCheck, Status> {
+        if !self.config.catalog {
+            return Ok(RegistrationCheck::default());
+        }
+        let mut check = self
+            .router
+            .catalog_addon()
+            .check_registration(&self.router, &reg.service_name, &reg.instance_id, types)
+            .await;
+        match check.refusal.take() {
+            Some((reason, status)) => {
+                self.router.metrics().register_refused(reason);
+                warn!(
+                    service = %crate::auth::clip(&reg.service_name),
+                    instance = %crate::auth::clip(&reg.instance_id),
+                    reason,
+                    error = %status.message(),
+                    "register rejected"
+                );
+                Err(status)
+            }
+            None => Ok(check),
+        }
+    }
+
     fn disconnect(&self, instance_id: &str, token: u64) -> bool {
         disconnect(
             &self.registry,
@@ -631,7 +688,9 @@ async fn run_stream(
     }
     // Validate the contracts and events before any session or registry state exists: a
     // malformed or oversized schema refuses the handshake outright.
-    let types = match registration(ctx.config.catalog, &first) {
+    let types = match registration(ctx.config.catalog, &first)
+        .and_then(|types| reserved_namespace(ctx.config.catalog, &first).map(|()| types))
+    {
         Ok(types) => types,
         Err(refusal) => {
             warn!(service = %crate::auth::clip(&first.service_name), instance = %crate::auth::clip(&first.instance_id), reason = refusal.reason, "register rejected");
@@ -660,6 +719,20 @@ async fn run_stream(
         return;
     }
     let mut principal = admission.principal;
+    // The catalogue add-on's check, before any session state exists: bounded by its timeout, and
+    // a retired (or, under `refuse`, incompatible) contract refuses the handshake.
+    let check = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        check = ctx.catalog_check(&first, &types) => check,
+    };
+    let check = match check {
+        Ok(check) => check,
+        Err(status) => {
+            let _ = tx.send(Err(status)).await;
+            return;
+        }
+    };
     let ack = protocol::register_ack(&ctx.config, &ctx.context);
     // So is the placement.
     let placement = Placement {
@@ -760,6 +833,12 @@ async fn run_stream(
         return;
     }
     ctx.router.refresh_gauges();
+    let addon = ctx.router.catalog_addon();
+    addon.accepted(&ctx.context, &instance_id, token, &check);
+    addon.send_notices(&ctx.context, &instance_id, token, check);
+    if service == crate::auth::CATALOG_SERVICE {
+        addon.addon_connected();
+    }
     // Requests taken over from a replaced session go out now that the ack is queued.
     ctx.router.start_session(&ctx.context, &instance_id, token);
     // From here on the sessions map holds the only strong sender, so removing the session ends
@@ -817,7 +896,9 @@ async fn run_stream(
                 }
                 // The contracts and events are validated before anything is recorded; a bad
                 // re-register closes the stream like a bad first `Register`.
-                let types = match registration(ctx.config.catalog, &reg) {
+                let types = match registration(ctx.config.catalog, &reg)
+                    .and_then(|types| reserved_namespace(ctx.config.catalog, &reg).map(|()| types))
+                {
                     Ok(types) => types,
                     Err(refusal) => {
                         ctx.router.metrics().register_refused(refusal.reason);
@@ -853,6 +934,20 @@ async fn run_stream(
                         Disposition::Allowed,
                     );
                 }
+                let check = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    check = ctx.catalog_check(&reg, &types) => check,
+                };
+                let check = match check {
+                    Ok(check) => check,
+                    Err(status) => {
+                        if let Some(tx) = out.upgrade() {
+                            let _ = tx.try_send(Err(status));
+                        }
+                        break;
+                    }
+                };
                 match ctx.register(token, &reg, &types, &placement) {
                     Some(Ok(())) => {
                         // The same late judgement as after the first `Register`: a reload may
@@ -883,6 +978,12 @@ async fn run_stream(
                                 tx.try_send(Ok(ack.clone()))
                         {
                             debug!(instance = %instance_id, "outbound buffer full, re-register ack dropped");
+                        }
+                        let addon = ctx.router.catalog_addon();
+                        addon.accepted(&ctx.context, &instance_id, token, &check);
+                        addon.send_notices(&ctx.context, &instance_id, token, check);
+                        if service == crate::auth::CATALOG_SERVICE {
+                            addon.addon_connected();
                         }
                     }
                     Some(Err(status)) => {

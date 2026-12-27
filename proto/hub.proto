@@ -945,6 +945,9 @@ message CatalogEntry {
   string deprecation_message = 12;
   // 0: no retirement date.
   int64 retire_at_ms = 13;
+  // The snodra-catalog add-on's last compatibility check of this contract on this hub; absent
+  // when it was never checked here.
+  CompatibilityCheck last_check = 14;
 }
 
 // Request for the whole live catalogue. Carries no parameters.
@@ -975,7 +978,7 @@ enum CatalogChangeOp {
   CATALOG_CHANGE_OP_ADDED = 1;
   // The last instance serving it left.
   CATALOG_CHANGE_OP_REMOVED = 2;
-  // Services, instances or lifecycle changed.
+  // Services, instances, lifecycle or last check changed.
   CATALOG_CHANGE_OP_CHANGED = 3;
   // The initial snapshot is complete; no subject.
   CATALOG_CHANGE_OP_SYNCED = 4;
@@ -1006,12 +1009,38 @@ message EventCatalogEntry {
   string deprecation_message = 7;
   // 0: no retirement date.
   int64 retire_at_ms = 8;
+  // As CatalogEntry.last_check.
+  CompatibilityCheck last_check = 9;
 }
 
 enum ContractLifecycle {
   CONTRACT_LIFECYCLE_ACTIVE = 0;
   CONTRACT_LIFECYCLE_DEPRECATED = 1;
   CONTRACT_LIFECYCLE_RETIRED = 2;
+}
+
+// How a contract compared with the snodra-catalog add-on's recorded history when this hub last
+// asked.
+enum CompatibilityVerdict {
+  // Accepted without a check (the add-on was absent, unreachable or slow).
+  COMPATIBILITY_VERDICT_UNCHECKED = 0;
+  COMPATIBILITY_VERDICT_COMPATIBLE = 1;
+  // Breaks the type's compatibility policy (see reasons).
+  COMPATIBILITY_VERDICT_INCOMPATIBLE = 2;
+  // The add-on could not compare the documents fully (see reasons).
+  COMPATIBILITY_VERDICT_CANNOT_PROVE = 3;
+  // A recorded version registered again with different documents.
+  COMPATIBILITY_VERDICT_CONTENT_CHANGED = 4;
+  // The first version recorded on its line: nothing to compare with.
+  COMPATIBILITY_VERDICT_NEW = 5;
+}
+
+message CompatibilityCheck {
+  CompatibilityVerdict verdict = 1;
+  // Why, each naming the document (payload, response) and the JSON path.
+  repeated string reasons = 2;
+  // Unix ms of the check; 0 for UNCHECKED.
+  int64 checked_at_ms = 3;
 }
 
 enum NoticeKind {

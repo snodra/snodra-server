@@ -16,6 +16,7 @@ use tracing::debug;
 
 use crate::auth::{Authorizer, bearer};
 use crate::catalog::{CatalogChangeEvent, Contract, ContractKey, EventEntry, Subject, unix_ms};
+use crate::catalog_addon::{CatalogAddon, SubjectKey};
 use crate::mtls::PeerCertificate;
 use crate::proto::catalog_server::Catalog;
 use crate::proto::{
@@ -37,6 +38,8 @@ pub struct CatalogService {
     /// Cancelled when the hub shuts down: every open `Watch` ends with UNAVAILABLE, so it never
     /// holds the drain.
     pub stopping: CancellationToken,
+    /// The snodra-catalog add-on's caches: each entry's lifecycle and last check.
+    pub addon: Arc<CatalogAddon>,
 }
 
 impl CatalogService {
@@ -54,7 +57,33 @@ impl CatalogService {
     }
 }
 
-fn entry(contract: Contract) -> CatalogEntry {
+/// What the add-on's caches say about `key`: the lifecycle (active without the add-on), the
+/// deprecation message, the retirement time and the last check.
+fn lifecycle_of(
+    addon: &CatalogAddon,
+    key: SubjectKey,
+) -> (
+    ContractLifecycle,
+    String,
+    i64,
+    Option<crate::proto::CompatibilityCheck>,
+) {
+    let now = std::time::SystemTime::now();
+    let last = addon.last_check(&key).map(|c| c.proto());
+    match addon.lifecycle(&key) {
+        Some(info) => (
+            info.proto_state(now),
+            info.message.clone().unwrap_or_default(),
+            info.retire_at.map_or(0, |at| unix_ms(Some(at))),
+            last,
+        ),
+        None => (ContractLifecycle::Active, String::new(), 0, last),
+    }
+}
+
+fn entry(addon: &CatalogAddon, contract: Contract) -> CatalogEntry {
+    let (lifecycle, deprecation_message, retire_at_ms, last_check) =
+        lifecycle_of(addon, SubjectKey::Contract(contract.key.clone()));
     CatalogEntry {
         r#type: contract.key.type_name,
         kind: contract.kind as i32,
@@ -66,40 +95,44 @@ fn entry(contract: Contract) -> CatalogEntry {
         instances: contract.instances.into_iter().collect(),
         requests_routed: contract.requests_routed,
         last_routed_at_ms: unix_ms(contract.last_routed_at),
-        lifecycle: ContractLifecycle::Active as i32,
-        deprecation_message: String::new(),
-        retire_at_ms: 0,
+        lifecycle: lifecycle as i32,
+        deprecation_message,
+        retire_at_ms,
+        last_check,
     }
 }
 
-fn event_entry(event: EventEntry) -> EventCatalogEntry {
+fn event_entry(addon: &CatalogAddon, event: EventEntry) -> EventCatalogEntry {
+    let (lifecycle, deprecation_message, retire_at_ms, last_check) =
+        lifecycle_of(addon, SubjectKey::Event(event.key.clone()));
     EventCatalogEntry {
         r#type: event.key.type_name,
         payload_version: event.key.payload_version,
         payload_schema: event.payload_schema.as_bytes().to_vec(),
         services: event.services.into_iter().collect(),
         instances: event.instances.into_iter().collect(),
-        lifecycle: ContractLifecycle::Active as i32,
-        deprecation_message: String::new(),
-        retire_at_ms: 0,
+        lifecycle: lifecycle as i32,
+        deprecation_message,
+        retire_at_ms,
+        last_check,
     }
 }
 
-fn change(op: CatalogChangeOp, subject: Option<Subject>) -> CatalogChange {
+fn change(addon: &CatalogAddon, op: CatalogChangeOp, subject: Option<Subject>) -> CatalogChange {
     CatalogChange {
         op: op as i32,
         subject: subject.map(|s| match s {
-            Subject::Contract(c) => catalog_change::Subject::Entry(entry(c)),
-            Subject::Event(e) => catalog_change::Subject::Event(event_entry(e)),
+            Subject::Contract(c) => catalog_change::Subject::Entry(entry(addon, c)),
+            Subject::Event(e) => catalog_change::Subject::Event(event_entry(addon, e)),
         }),
     }
 }
 
-fn from_event(event: CatalogChangeEvent) -> CatalogChange {
+fn from_event(addon: &CatalogAddon, event: CatalogChangeEvent) -> CatalogChange {
     match event {
-        CatalogChangeEvent::Added(s) => change(CatalogChangeOp::Added, Some(s)),
-        CatalogChangeEvent::Removed(s) => change(CatalogChangeOp::Removed, Some(s)),
-        CatalogChangeEvent::Changed(s) => change(CatalogChangeOp::Changed, Some(s)),
+        CatalogChangeEvent::Added(s) => change(addon, CatalogChangeOp::Added, Some(s)),
+        CatalogChangeEvent::Removed(s) => change(addon, CatalogChangeOp::Removed, Some(s)),
+        CatalogChangeEvent::Changed(s) => change(addon, CatalogChangeOp::Changed, Some(s)),
     }
 }
 
@@ -125,7 +158,8 @@ impl Catalog for CatalogService {
         request: Request<WatchCatalogRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         self.authorize(&request).await?;
-        let synced = change(CatalogChangeOp::Synced, None);
+        let addon = Arc::clone(&self.addon);
+        let synced = change(&addon, CatalogChangeOp::Synced, None);
         let shutdown = shutdown(self.stopping.clone());
         if !self.enabled {
             // SYNCED, then an open stream that carries nothing until the hub stops.
@@ -136,14 +170,14 @@ impl Catalog for CatalogService {
         debug!(entries = snapshot.len(), "catalog watched");
         let initial: Vec<Result<CatalogChange, Status>> = snapshot
             .into_iter()
-            .map(|s| Ok(change(CatalogChangeOp::Added, Some(s))))
+            .map(|s| Ok(change(&addon, CatalogChangeOp::Added, Some(s))))
             .chain(std::iter::once(Ok(synced)))
             .collect();
         // The receiver is read only as fast as the caller reads: a slow caller lags its own
         // receiver, never the registry, and is closed with RESOURCE_EXHAUSTED. The hub stopping
         // closes it too; the first error ends the stream.
-        let changes = BroadcastStream::new(changes).map(|item| match item {
-            Ok(event) => Ok(from_event(event)),
+        let changes = BroadcastStream::new(changes).map(move |item| match item {
+            Ok(event) => Ok(from_event(&addon, event)),
             Err(BroadcastStreamRecvError::Lagged(_)) => {
                 debug!("catalog watcher fell behind");
                 Err(Status::resource_exhausted(LAGGED))
@@ -174,7 +208,7 @@ impl Catalog for CatalogService {
             .registry
             .catalog_unhashed()
             .into_iter()
-            .map(entry)
+            .map(|c| entry(&self.addon, c))
             .collect();
         debug!(entries = entries.len(), "catalog listed");
         Ok(Response::new(ListCatalogResponse { entries }))
@@ -198,7 +232,7 @@ impl Catalog for CatalogService {
             response_version: wanted.response_version.max(1),
         };
         match self.registry.contract(&key) {
-            Some(contract) => Ok(Response::new(entry(contract))),
+            Some(contract) => Ok(Response::new(entry(&self.addon, contract))),
             None => Err(Status::not_found(format!("no live contract {key}"))),
         }
     }

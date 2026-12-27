@@ -191,6 +191,19 @@ pub struct Config {
     /// the implicit contract `(1, 1)`, requests route by type name alone and the catalogue
     /// views are empty.
     pub catalog: bool,
+    /// Whether a `Register` needs the snodra-catalog add-on. `SNODRA_SERVER_CATALOG_ADDON`:
+    /// `optional` (default: without the add-on registrations are accepted unchecked) or `required`.
+    pub catalog_addon: AddonMode,
+    /// How long a `Register` waits for the add-on's `snodra.catalog.Check` before it is accepted
+    /// unchecked. `SNODRA_SERVER_CATALOG_CHECK_TIMEOUT`, default 2 s, positive.
+    pub catalog_check_timeout: Duration,
+    /// How often the hub reads the add-on's lifecycle (`snodra.catalog.Lifecycle`) into its
+    /// cache. `SNODRA_SERVER_CATALOG_REFRESH`, default 10 s, positive.
+    pub catalog_refresh: Duration,
+    /// Registrations accepted unchecked that the hub keeps to check and record once the add-on is
+    /// back; past this the oldest is dropped (and counted). `SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE`,
+    /// default 10 000, positive.
+    pub catalog_unchecked_queue: usize,
     /// The settings of [`REMOVED_SETTINGS`] the environment still sets: they are not read, and
     /// each is a startup warning ([`Config::security_warnings`]).
     pub removed_settings: Vec<&'static str>,
@@ -262,6 +275,10 @@ impl Default for Config {
             event_payloads: false,
             event_max_tails: 4,
             catalog: true,
+            catalog_addon: AddonMode::Optional,
+            catalog_check_timeout: Duration::from_secs(2),
+            catalog_refresh: Duration::from_secs(10),
+            catalog_unchecked_queue: 10_000,
             removed_settings: Vec::new(),
         }
     }
@@ -450,6 +467,22 @@ impl Config {
         }
         if let Some(v) = var("SNODRA_SERVER_CATALOG") {
             c.catalog = parse_on_off(&v).context("SNODRA_SERVER_CATALOG")?;
+        }
+        if let Some(v) = var("SNODRA_SERVER_CATALOG_ADDON") {
+            c.catalog_addon = v.parse().context("SNODRA_SERVER_CATALOG_ADDON")?;
+        }
+        if let Some(v) = var("SNODRA_SERVER_CATALOG_CHECK_TIMEOUT") {
+            c.catalog_check_timeout =
+                parse_duration(&v).context("SNODRA_SERVER_CATALOG_CHECK_TIMEOUT")?;
+        }
+        if let Some(v) = var("SNODRA_SERVER_CATALOG_REFRESH") {
+            c.catalog_refresh = parse_duration(&v).context("SNODRA_SERVER_CATALOG_REFRESH")?;
+        }
+        if let Some(v) = var("SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE") {
+            c.catalog_unchecked_queue = v
+                .trim()
+                .parse()
+                .context("SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE")?;
         }
         c.removed_settings = REMOVED_SETTINGS
             .into_iter()
@@ -679,6 +712,15 @@ impl Config {
         }
         if self.jwks_refresh.is_zero() {
             bail!("SNODRA_SERVER_JWKS_REFRESH must be positive");
+        }
+        if self.catalog_check_timeout.is_zero() {
+            bail!("SNODRA_SERVER_CATALOG_CHECK_TIMEOUT must be positive");
+        }
+        if self.catalog_refresh.is_zero() {
+            bail!("SNODRA_SERVER_CATALOG_REFRESH must be positive");
+        }
+        if self.catalog_unchecked_queue == 0 {
+            bail!("SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE must be positive");
         }
         if let Some(uri) = &self.jwt_jwks_uri {
             jwks_uri_host(uri).context("SNODRA_SERVER_JWT_JWKS_URI")?;
@@ -1053,6 +1095,36 @@ pub fn peer_origin(url: &str) -> anyhow::Result<String> {
 }
 
 /// `on` or `off`, any case; nothing else.
+/// Whether a `Register` needs the snodra-catalog add-on (`SNODRA_SERVER_CATALOG_ADDON`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddonMode {
+    /// Without the add-on, registrations are accepted unchecked.
+    Optional,
+    /// Without the add-on, registrations are refused (`UNAVAILABLE`), except the add-ons' own.
+    Required,
+}
+
+impl AddonMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+}
+
+impl std::str::FromStr for AddonMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "optional" => Ok(Self::Optional),
+            "required" => Ok(Self::Required),
+            other => bail!("{other:?} is not optional or required"),
+        }
+    }
+}
+
 fn parse_on_off(s: &str) -> anyhow::Result<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
         "on" => Ok(true),
@@ -2352,6 +2424,36 @@ mod tests {
                 err.to_string().contains("SNODRA_SERVER_CATALOG"),
                 "{value:?}: {err:#}"
             );
+        }
+    }
+
+    #[test]
+    fn the_catalog_addon_settings_have_their_defaults_and_bounds() {
+        let c = with_env(&[]).unwrap();
+        assert_eq!(c.catalog_addon, AddonMode::Optional);
+        assert_eq!(c.catalog_check_timeout, Duration::from_secs(2));
+        assert_eq!(c.catalog_refresh, Duration::from_secs(10));
+        assert_eq!(c.catalog_unchecked_queue, 10_000);
+        let c = with_env(&[
+            ("SNODRA_SERVER_CATALOG_ADDON", " Required "),
+            ("SNODRA_SERVER_CATALOG_CHECK_TIMEOUT", "500ms"),
+            ("SNODRA_SERVER_CATALOG_REFRESH", "1m"),
+            ("SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE", "5"),
+        ])
+        .unwrap();
+        assert_eq!(c.catalog_addon, AddonMode::Required);
+        assert_eq!(c.catalog_check_timeout, Duration::from_millis(500));
+        assert_eq!(c.catalog_refresh, Duration::from_secs(60));
+        assert_eq!(c.catalog_unchecked_queue, 5);
+        for (name, value) in [
+            ("SNODRA_SERVER_CATALOG_ADDON", "maybe"),
+            ("SNODRA_SERVER_CATALOG_CHECK_TIMEOUT", "0"),
+            ("SNODRA_SERVER_CATALOG_REFRESH", "0s"),
+            ("SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE", "0"),
+            ("SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE", "-1"),
+        ] {
+            let err = with_env(&[(name, value)]).expect_err(&format!("{name}={value:?}"));
+            assert!(format!("{err:#}").contains(name), "{name}: {err:#}");
         }
     }
 
