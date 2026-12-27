@@ -61,6 +61,16 @@ function lifecycle(e, addonState) {
   return badge(level, text, title);
 }
 
+/** What a recorded version waits for: an admin's Accept of its breaking verdict or conflict. */
+function pendingBadge(v) {
+  if (v.conflicted) return badge('crit', 'conflict', 'Another content was recorded for one of its document versions: accept it to clear');
+  if (v.pending === 'incompatible' || v.pending === 'content-changed') {
+    return badge('crit', v.pending, 'Recorded with this verdict and not accepted: new registrations of it are checked against it');
+  }
+  if (v.pending === 'unchecked') return badge('warn', 'unchecked', 'Recorded without a check: compared with the lower versions at every check');
+  return { class: 'dim', content: '—' };
+}
+
 /** The add-on's last compatibility check of a contract on this hub. */
 function lastCheck(e) {
   const spec = verdictSpec(e.lastCheck);
@@ -327,6 +337,18 @@ export default {
       done: `Retired ${name}.`,
     });
 
+    const accept = (e, name) => act({
+      title: `Accept ${name}?`,
+      lines: [
+        `snodra-catalog found it ${e.lastCheck?.verdict || 'breaking'}; until it is accepted, every new registration of these documents is checked against that verdict (refused under enforcement refuse).`,
+        'Accepting makes these documents the accepted version: they answer compatible from now on, on every hub. Callers and consumers of the older versions are not checked again.',
+      ],
+      confirm: 'Accept',
+      path: 'catalog/lifecycle/accept',
+      body: { contract: contractRef(e) },
+      done: `Accepted ${name}.`,
+    });
+
     const setPolicy = (type, current) => {
       const select = h('select', { 'aria-label': 'Policy' },
         POLICIES.map((p) => h('option', { value: p, selected: p === current ? true : null }, p)));
@@ -346,7 +368,10 @@ export default {
     const actions = (e, name) => {
       const state = e.lifecycle || 'active';
       const policy = (last.addon?.policies || []).find((p) => p.type === e.type)?.policy;
+      const breaking = ['incompatible', 'content-changed'].includes(e.lastCheck?.verdict);
       return h('td', { class: 'nowrap actions' },
+        breaking ? h('button', { type: 'button', on: { click: () => accept(e, name) } }, 'Accept…') : null,
+        breaking ? ' ' : null,
         state === 'active'
           ? h('button', { type: 'button', on: { click: () => deprecate(e, name) } }, 'Deprecate…')
           : h('button', { type: 'button', on: { click: () => undeprecate(e, name) } }, 'Undeprecate…'),
@@ -493,6 +518,7 @@ export default {
         { label: 'Payload', class: 'num', title: 'Payload version' },
         { label: 'Response', class: 'num', title: 'Response version (none for an event)' },
         'Services',
+        { label: 'Verdict', title: 'A breaking verdict or a conflicting content recorded and not accepted yet' },
         { label: 'First seen', class: 'nowrap' },
         { label: 'Last seen', class: 'nowrap' },
       ];
@@ -511,6 +537,7 @@ export default {
             num(`v${v.payloadVersion}`),
             v.kind === 'event' ? { class: 'dim num', content: '—' } : num(`v${v.responseVersion}`),
             services(v.services || []),
+            pendingBadge(v),
             when(v.firstSeen),
             when(v.lastSeen),
           ],

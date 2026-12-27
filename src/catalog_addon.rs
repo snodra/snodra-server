@@ -16,7 +16,10 @@
 //! * **Two bounded queues**: the `snodra.catalog.Record`s still to send (retried while the add-on
 //!   is unreachable), and the registrations accepted unchecked while the add-on was lost or slow,
 //!   checked and recorded once it answers again if their session is still live (oldest dropped
-//!   first, counted). A late `incompatible` never disconnects anyone: the pod gets a `Notice`.
+//!   first, counted). A late `incompatible` never disconnects anyone: the pod gets a `Notice`; the
+//!   add-on keeps the verdict, so a new registration of the same documents is judged by it until
+//!   an admin accepts the contract (`snodra.catalog.Accept`). A record the add-on fails to take
+//!   waits as its keys only; a check it refuses is final (the contracts' last check says so).
 //!
 //! A `Register` is checked ([`CatalogAddon::check_registration`]) after its contracts are
 //! validated and before they are recorded in the registry: every declared contract against the
@@ -62,6 +65,7 @@ pub const SET_POLICY: &str = "snodra.catalog.SetPolicy";
 pub const DEPRECATE: &str = "snodra.catalog.Deprecate";
 pub const UNDEPRECATE: &str = "snodra.catalog.Undeprecate";
 pub const RETIRE: &str = "snodra.catalog.Retire";
+pub const ACCEPT: &str = "snodra.catalog.Accept";
 
 /// The event browser add-on registers in required mode before the catalogue add-on is live.
 const EVENT_BROWSER_SERVICE: &str = "snodra-event-browser";
@@ -132,10 +136,12 @@ pub struct ContractDoc {
 pub enum Verdict {
     Compatible,
     Incompatible,
-    CannotProve,
     Retired,
     ContentChanged,
     New,
+    /// Also any verdict this hub does not know (a newer add-on's): never read as compatible.
+    #[serde(other)]
+    CannotProve,
 }
 
 impl Verdict {
@@ -189,8 +195,10 @@ impl LifecycleState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Enforcement {
-    Warn,
     Refuse,
+    /// Also any enforcement this hub does not know (a newer add-on's).
+    #[serde(other)]
+    Warn,
 }
 
 /// `snodra.catalog.Check` (query).
@@ -230,8 +238,34 @@ pub struct Record {
     pub contracts: Vec<ContractDoc>,
     #[serde(default)]
     pub verdicts: Vec<Verdict>,
+    /// The reasons of each verdict (one list per contract), or empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<Vec<String>>,
     #[serde(default)]
     pub unchecked: bool,
+}
+
+/// The answer of a `Record`: the documents whose version the add-on already held with another
+/// content (an add-on before 0.2.0 answers `{}`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecordAnswer {
+    #[serde(default)]
+    pub conflicts: Vec<RecordConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordConflict {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub recorded_hash: String,
+    #[serde(default)]
+    pub hash: String,
 }
 
 /// `snodra.catalog.History` (query).
@@ -281,6 +315,10 @@ pub struct LifecycleAnswer {
     #[serde(default)]
     pub policies: Vec<TypePolicy>,
     pub at: String,
+    /// The add-on cut the answer at its bound: the cache keeps the entries it already held for
+    /// the contracts past the last one listed.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -385,12 +423,27 @@ pub struct Retire {
     pub hub_id: Option<String>,
 }
 
+/// `snodra.catalog.Accept` (command, admins): the contract's recorded breaking verdict (or
+/// conflicting content) is accepted and answers compatible from now on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Accept {
+    pub contract: ContractRef,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+}
+
 // ---------------------------------------------------------------------------------------------
 // The actor of an admin command
 
 /// The admin commands that carry an `actor` and a `hubId`, which the hub writes.
 pub fn carries_actor(type_name: &str) -> bool {
-    matches!(type_name, SET_POLICY | DEPRECATE | UNDEPRECATE | RETIRE)
+    matches!(
+        type_name,
+        SET_POLICY | DEPRECATE | UNDEPRECATE | RETIRE | ACCEPT
+    )
 }
 
 /// Who an admin command is from: the ACL service of the caller's token, the `azp` of its JWT
@@ -621,6 +674,20 @@ impl LastCheck {
     }
 }
 
+/// Why a compatibility check has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckFailure {
+    /// The add-on refused the request (`INVALID_REQUEST`): its message. Final.
+    Refused(String),
+    /// The add-on did not answer in time, failed, or answered something unreadable.
+    Unavailable,
+}
+
+/// The reason recorded as the last check of a contract whose check the add-on refused.
+fn refusal_reason(message: &str) -> String {
+    clip_bytes(&format!("refused by snodra-catalog: {message}"), MAX_TEXT)
+}
+
 /// Why an action or a read the dashboard forwards to the add-on has no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminError {
@@ -675,21 +742,97 @@ struct Unchecked {
     at: SystemTime,
 }
 
-/// A `Record` waiting to be sent: ready, or (while the add-on is lost) only the contracts' keys,
-/// whose documents are read from the registry when it is sent, so the queue's memory does not
-/// depend on schema sizes. A keyed record of a session that ended meanwhile is dropped.
+/// A `Record` waiting to be sent: ready, or (while the add-on is lost, or once sending it failed)
+/// only the contracts' keys, whose documents are read from the registry when it is sent, so the
+/// queue's memory does not depend on schema sizes. A keyed record of a session that ended
+/// meanwhile is dropped, and so is a key whose documents the session changed since.
 #[derive(Debug, Clone)]
 enum Pending {
-    Ready(Record),
+    /// A record, and the session it is about (`None`: none, it is kept whole on a failure).
+    Ready(Record, Option<Origin>),
     Keys {
         ctx: ContextId,
         instance: String,
         token: u64,
         at: SystemTime,
-        keys: Vec<SubjectKey>,
-        /// One per key, or empty.
-        verdicts: Vec<Verdict>,
+        items: Vec<Keyed>,
     },
+}
+
+/// The session a ready record is about.
+#[derive(Debug, Clone)]
+struct Origin {
+    ctx: ContextId,
+    instance: String,
+    token: u64,
+    at: SystemTime,
+}
+
+/// One contract of a keyed record: its key, a fingerprint of the documents it was judged on
+/// (`None`: whatever the session registers now), and its verdict with the reasons.
+#[derive(Debug, Clone)]
+struct Keyed {
+    key: SubjectKey,
+    fingerprint: Option<u64>,
+    verdict: Option<(Verdict, Vec<String>)>,
+}
+
+/// The `contract` of an admin command's payload.
+fn payload_contract(payload: &[u8]) -> Option<ContractRef> {
+    #[derive(Deserialize)]
+    struct WithContract {
+        contract: ContractRef,
+    }
+    serde_json::from_slice::<WithContract>(payload)
+        .ok()
+        .map(|w| w.contract)
+}
+
+/// The documents of `checked` the add-on judged, with their verdicts.
+fn judged_docs(checked: &[(ContractDoc, Option<Checked>)]) -> Vec<(ContractDoc, Option<Checked>)> {
+    checked
+        .iter()
+        .filter(|(_, v)| v.is_some())
+        .cloned()
+        .collect()
+}
+
+/// `record` (about the session `origin`) as its keys only.
+fn keyed(origin: Origin, record: &Record) -> Pending {
+    let judged = record.verdicts.len() == record.contracts.len();
+    Pending::Keys {
+        ctx: origin.ctx,
+        instance: origin.instance,
+        token: origin.token,
+        at: origin.at,
+        items: record
+            .contracts
+            .iter()
+            .enumerate()
+            .map(|(i, d)| Keyed {
+                key: SubjectKey::of_ref(&d.contract),
+                fingerprint: Some(fingerprint(d)),
+                verdict: judged.then(|| {
+                    (
+                        record.verdicts[i],
+                        record.reasons.get(i).cloned().unwrap_or_default(),
+                    )
+                }),
+            })
+            .collect(),
+    }
+}
+
+/// A fingerprint of a contract's documents (not a digest: only to tell whether they changed).
+fn fingerprint(d: &ContractDoc) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    d.payload_schema.to_string().hash(&mut h);
+    d.response_schema
+        .as_ref()
+        .map(Value::to_string)
+        .hash(&mut h);
+    h.finish()
 }
 
 #[derive(Default)]
@@ -1024,7 +1167,7 @@ impl CatalogAddon {
     }
 
     fn replace_lifecycle(&self, answer: &LifecycleAnswer) {
-        let entries: HashMap<SubjectKey, LifecycleInfo> = answer
+        let mut entries: HashMap<SubjectKey, LifecycleInfo> = answer
             .entries
             .iter()
             .filter(|e| e.lifecycle != LifecycleState::Active)
@@ -1039,6 +1182,27 @@ impl CatalogAddon {
                 )
             })
             .collect();
+        if answer.truncated {
+            // The add-on listed the first contracts in key order only: what the cache held past
+            // the last one listed is kept (the next readings may bring it).
+            warn!(
+                entries = answer.entries.len(),
+                "snodra-catalog's lifecycle answer is truncated; the cache keeps its older entries past it"
+            );
+            // By type: the add-on orders by type first, so every type after the last listed one
+            // (and that type's own contracts it did not reach) is past the cut.
+            let last = answer.entries.last().map(|e| e.contract.type_name.clone());
+            let held = self.lifecycle.read().unwrap().clone();
+            for (key, info) in held {
+                let type_name = match &key {
+                    SubjectKey::Contract(k) => &k.type_name,
+                    SubjectKey::Event(k) => &k.type_name,
+                };
+                if last.as_ref().is_none_or(|l| type_name >= l) {
+                    entries.entry(key).or_insert(info);
+                }
+            }
+        }
         let any = !entries.is_empty();
         *self.lifecycle.write().unwrap() = entries;
         self.any_lifecycle.store(any, Ordering::Relaxed);
@@ -1250,9 +1414,18 @@ impl CatalogAddon {
         out.state = Some(state);
         let answer = match state {
             AddonState::Live => self.check(router, &ask).await,
-            _ => None,
+            _ => Err(CheckFailure::Unavailable),
         };
-        let Some(answer) = answer else {
+        // A refusal is an answer: the contracts are accepted as not proved, never checked again.
+        if let Err(CheckFailure::Refused(message)) = &answer {
+            let reason = refusal_reason(message);
+            out.checked = ask
+                .into_iter()
+                .map(|d| (d, Some((Verdict::CannotProve, vec![reason.clone()]))))
+                .collect();
+            return out;
+        }
+        let Ok(answer) = answer else {
             if required {
                 out.refusal = Some((
                     "catalog_addon_unavailable",
@@ -1430,11 +1603,17 @@ impl CatalogAddon {
             }
             self.publish(changed);
         }
-        let absent = check.state == Some(AddonState::Absent)
-            || (check.state.is_none() && self.state() == AddonState::Absent);
-        if absent {
+        // Read again now: the add-on may have connected since the registration was judged, after
+        // its first connection's catch-up had listed the sessions (this one not yet among them).
+        if self.state() == AddonState::Absent {
             return;
         }
+        let origin = Origin {
+            ctx: ctx.clone(),
+            instance: instance.to_string(),
+            token,
+            at: now,
+        };
         let at = rfc3339(now);
         let mut records = Vec::new();
         if check.unchecked {
@@ -1448,21 +1627,12 @@ impl CatalogAddon {
                 self.metrics.catalog_unchecked();
             }
             // What the add-on did answer is recorded now; the rest when it is checked late.
-            let (docs, verdicts): (Vec<_>, Vec<_>) = check
-                .checked
-                .iter()
-                .filter_map(|(d, v)| v.as_ref().map(|(v, _)| (d.clone(), *v)))
-                .unzip();
-            if !docs.is_empty() {
-                records.extend(self.records(&at, docs, verdicts, false));
+            let judged = judged_docs(&check.checked);
+            if !judged.is_empty() {
+                records.extend(self.records(&at, judged, false));
             }
         } else if !check.checked.is_empty() {
-            let (docs, verdicts): (Vec<_>, Vec<_>) = check
-                .checked
-                .iter()
-                .filter_map(|(d, v)| v.as_ref().map(|(v, _)| (d.clone(), *v)))
-                .unzip();
-            records.extend(self.records(&at, docs, verdicts, false));
+            records.extend(self.records(&at, judged_docs(&check.checked), false));
         }
         let mut pending: Vec<Pending> = Vec::new();
         if !check.already_live.is_empty() {
@@ -1473,23 +1643,40 @@ impl CatalogAddon {
                     instance: instance.to_string(),
                     token,
                     at: now,
-                    keys: check
+                    items: check
                         .already_live
                         .iter()
-                        .map(|d| SubjectKey::of_ref(&d.contract))
+                        .map(|d| Keyed {
+                            key: SubjectKey::of_ref(&d.contract),
+                            fingerprint: Some(fingerprint(d)),
+                            verdict: None,
+                        })
                         .collect(),
-                    verdicts: Vec::new(),
                 });
             } else {
-                records.extend(self.records(&at, check.already_live.clone(), Vec::new(), false));
+                let live = check
+                    .already_live
+                    .iter()
+                    .map(|d| (d.clone(), None))
+                    .collect();
+                records.extend(self.records(&at, live, false));
             }
         }
-        pending.extend(records.into_iter().map(Pending::Ready));
+        pending.extend(
+            records
+                .into_iter()
+                .map(|r| Pending::Ready(r, Some(origin.clone()))),
+        );
         self.queue_pending(pending);
     }
 
-    fn queue_records(&self, records: Vec<Record>) {
-        self.queue_pending(records.into_iter().map(Pending::Ready).collect());
+    fn queue_records(&self, records: Vec<Record>, origin: Option<Origin>) {
+        self.queue_pending(
+            records
+                .into_iter()
+                .map(|r| Pending::Ready(r, origin.clone()))
+                .collect(),
+        );
     }
 
     fn queue_pending(&self, records: Vec<Pending>) {
@@ -1557,29 +1744,39 @@ impl CatalogAddon {
         }
     }
 
-    /// `docs` as `Record`s of at most [`MAX_CONTRACTS`] contracts.
+    /// `docs` as `Record`s of at most [`MAX_CONTRACTS`] contracts: the judged ones with their
+    /// verdicts and reasons, the others (`None`) apart, without verdicts (`unchecked` set on them
+    /// when `unchecked`).
     fn records(
         &self,
         at: &str,
-        docs: Vec<ContractDoc>,
-        verdicts: Vec<Verdict>,
+        docs: Vec<(ContractDoc, Option<Checked>)>,
         unchecked: bool,
     ) -> Vec<Record> {
-        let with_verdicts = verdicts.len() == docs.len();
-        let mut verdicts = verdicts.into_iter();
-        docs.chunks(MAX_CONTRACTS)
-            .map(|chunk| Record {
+        let (judged, rest): (Vec<_>, Vec<_>) = docs.into_iter().partition(|(_, v)| v.is_some());
+        let mut out = Vec::new();
+        for chunk in judged.chunks(MAX_CONTRACTS) {
+            let (verdicts, reasons) = chunk.iter().filter_map(|(_, v)| v.clone()).unzip();
+            out.push(Record {
                 hub_id: self.config.hub_id.clone(),
                 at: at.to_string(),
-                contracts: chunk.to_vec(),
-                verdicts: if with_verdicts {
-                    verdicts.by_ref().take(chunk.len()).collect()
-                } else {
-                    Vec::new()
-                },
+                contracts: chunk.iter().map(|(d, _)| d.clone()).collect(),
+                verdicts,
+                reasons,
+                unchecked: false,
+            });
+        }
+        for chunk in rest.chunks(MAX_CONTRACTS) {
+            out.push(Record {
+                hub_id: self.config.hub_id.clone(),
+                at: at.to_string(),
+                contracts: chunk.iter().map(|(d, _)| d.clone()).collect(),
+                verdicts: Vec::new(),
+                reasons: Vec::new(),
                 unchecked,
-            })
-            .collect()
+            });
+        }
+        out
     }
 
     fn session_live(&self, item: &Unchecked) -> bool {
@@ -1610,21 +1807,68 @@ impl CatalogAddon {
         true
     }
 
-    /// Drops the queued sessions that ended. Runs on every worker tick, add-on or not.
+    /// Drops the queued sessions that ended, and the last checks of contracts no longer live on
+    /// this hub. Runs on every worker tick, add-on or not.
     pub fn sweep(&self) {
         self.queues
             .lock()
             .unwrap()
             .unchecked
             .retain(|u| self.session_live(u));
+        let keys: Vec<SubjectKey> = self.last_checks.lock().unwrap().keys().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let (contracts, events): (Vec<_>, Vec<_>) = keys
+            .iter()
+            .partition(|k| matches!(k, SubjectKey::Contract(_)));
+        let contract_keys: Vec<ContractKey> = contracts
+            .iter()
+            .filter_map(|k| match k {
+                SubjectKey::Contract(c) => Some(c.clone()),
+                SubjectKey::Event(_) => None,
+            })
+            .collect();
+        let event_keys: Vec<EventKey> = events
+            .iter()
+            .filter_map(|k| match k {
+                SubjectKey::Event(e) => Some(e.clone()),
+                SubjectKey::Contract(_) => None,
+            })
+            .collect();
+        let (live_contracts, live_events) = self.registry.live_keys(&contract_keys, &event_keys);
+        let gone: Vec<SubjectKey> = contract_keys
+            .into_iter()
+            .zip(live_contracts)
+            .filter(|(_, live)| !live)
+            .map(|(k, _)| SubjectKey::Contract(k))
+            .chain(
+                event_keys
+                    .into_iter()
+                    .zip(live_events)
+                    .filter(|(_, live)| !live)
+                    .map(|(k, _)| SubjectKey::Event(k)),
+            )
+            .collect();
+        if !gone.is_empty() {
+            let mut last = self.last_checks.lock().unwrap();
+            for k in &gone {
+                last.remove(k);
+            }
+        }
     }
 
     // ---- calls -----------------------------------------------------------------------------
 
     /// One `snodra.catalog.Check` per [`MAX_CONTRACTS`] documents, within the check timeout
-    /// overall. `None` when the add-on did not answer them all in time, refused, or answered
-    /// something the hub cannot read.
-    pub async fn check(&self, router: &Arc<Router>, docs: &[ContractDoc]) -> Option<CheckAnswer> {
+    /// overall. [`CheckFailure::Refused`] when the add-on refused the request (it will refuse it
+    /// again: final), [`CheckFailure::Unavailable`] when it did not answer them all in time or
+    /// answered something the hub cannot read (it may pass on a retry).
+    pub async fn check(
+        &self,
+        router: &Arc<Router>,
+        docs: &[ContractDoc],
+    ) -> Result<CheckAnswer, CheckFailure> {
         let budget = self.config.catalog_check_timeout;
         let calls = async {
             let mut all = CheckAnswer {
@@ -1635,7 +1879,7 @@ impl CatalogAddon {
                 let payload = serde_json::to_vec(&Check {
                     contracts: chunk.to_vec(),
                 })
-                .ok()?;
+                .map_err(|_| CheckFailure::Unavailable)?;
                 let answer = router
                     .query_internal(CHECK, payload, budget, HashMap::new())
                     .await;
@@ -1643,8 +1887,12 @@ impl CatalogAddon {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         self.metrics.catalog_addon_call("check", outcome(&e));
+                        if refused(&e) {
+                            warn!(error = %crate::auth::clip(&e.message), "snodra-catalog refused a compatibility check");
+                            return Err(CheckFailure::Refused(clip_bytes(&e.message, MAX_TEXT)));
+                        }
                         debug!(error = %e, "snodra.catalog.Check failed");
-                        return None;
+                        return Err(CheckFailure::Unavailable);
                     }
                 };
                 match serde_json::from_slice::<CheckAnswer>(&answer) {
@@ -1657,18 +1905,18 @@ impl CatalogAddon {
                     Err(e) => {
                         self.metrics.catalog_addon_call("check", "unavailable");
                         warn!(error = %e, "snodra.catalog.Check answer unreadable");
-                        return None;
+                        return Err(CheckFailure::Unavailable);
                     }
                 }
             }
             self.metrics.catalog_addon_call("check", "ok");
-            Some(all)
+            Ok(all)
         };
         match tokio::time::timeout(budget, calls).await {
             Ok(answer) => answer,
             Err(_) => {
                 self.metrics.catalog_addon_call("check", "timeout");
-                None
+                Err(CheckFailure::Unavailable)
             }
         }
     }
@@ -1725,7 +1973,7 @@ impl CatalogAddon {
     }
 
     /// An admin command the dashboard forwards (`SetPolicy`, `Deprecate`, `Undeprecate`,
-    /// `Retire`), with `actor` and this hub's id written into it. Once the add-on accepted it the
+    /// `Retire`, `Accept`), with `actor` and this hub's id written into it. Once the add-on accepted it the
     /// lifecycle is read again at once, in the background (the action answers without waiting for
     /// it), so this hub enforces it and its watchers hear of it without waiting for the next
     /// refresh.
@@ -1739,6 +1987,9 @@ impl CatalogAddon {
         if self.state() != AddonState::Live {
             return Err(AdminError::NotConnected);
         }
+        let contract = (type_name == ACCEPT)
+            .then(|| payload_contract(payload))
+            .flatten();
         let payload =
             stamp_actor(payload, actor, &self.config.hub_id).map_err(AdminError::Refused)?;
         match router
@@ -1747,12 +1998,34 @@ impl CatalogAddon {
         {
             Ok(()) => {
                 self.metrics.catalog_addon_call("admin", "ok");
+                self.accepted_by_admin(contract, actor);
                 let (addon, router) = (Arc::clone(self), Arc::clone(router));
                 tokio::spawn(async move { addon.refresh_lifecycle(&router).await });
                 Ok(())
             }
             Err(e) => Err(self.admin_error("admin", &e)),
         }
+    }
+
+    /// An admin accepted `contract` (`snodra.catalog.Accept`): its last check on this hub reads
+    /// compatible from now on, naming who accepted it.
+    fn accepted_by_admin(&self, contract: Option<ContractRef>, actor: &str) {
+        let Some(contract) = contract else {
+            return;
+        };
+        let key = SubjectKey::of_ref(&contract);
+        if self.last_check(&key).is_none() {
+            return;
+        }
+        let changed = self.set_last_check(
+            key,
+            LastCheck {
+                verdict: Some(Verdict::Compatible),
+                reasons: vec![clip_bytes(&format!("accepted by {actor}"), MAX_TEXT)],
+                checked_at: Some(SystemTime::now()),
+            },
+        );
+        self.publish(changed);
     }
 
     fn admin_error(&self, call: &'static str, e: &RouteError) -> AdminError {
@@ -1780,15 +2053,15 @@ impl CatalogAddon {
     }
 
     /// The records of a keyed [`Pending`]: the documents the session `instance`/`token` registers
-    /// now for `keys`; none when the session ended.
+    /// now for its keys, a key whose documents changed since it was judged left out; none when the
+    /// session ended.
     fn keyed_records(
         &self,
         ctx: &ContextId,
         instance: &str,
         token: u64,
         at: SystemTime,
-        keys: &[SubjectKey],
-        verdicts: Vec<Verdict>,
+        items: &[Keyed],
     ) -> Vec<Record> {
         if self.sessions.token_of(ctx, instance) != Some(token) {
             return Vec::new();
@@ -1797,18 +2070,20 @@ impl CatalogAddon {
         else {
             return Vec::new();
         };
-        let docs: Vec<ContractDoc> = contracts
+        let docs: Vec<(ContractDoc, Option<Checked>)> = contracts
             .iter()
             .map(|c| contract_doc(c, &service, instance))
             .chain(events.iter().map(|e| event_doc(e, &service, instance)))
-            .filter(|d| keys.contains(&SubjectKey::of_ref(&d.contract)))
+            .filter_map(|d| {
+                let key = SubjectKey::of_ref(&d.contract);
+                let item = items.iter().find(|i| i.key == key)?;
+                if item.fingerprint.is_some_and(|f| f != fingerprint(&d)) {
+                    return None;
+                }
+                Some((d, item.verdict.clone()))
+            })
             .collect();
-        let verdicts = if verdicts.len() == docs.len() {
-            verdicts
-        } else {
-            Vec::new()
-        };
-        self.records(&rfc3339(at), docs, verdicts, false)
+        self.records(&rfc3339(at), docs, false)
     }
 
     /// Puts `records` (a keyed record's expansion) back at the head of the queue, within
@@ -1818,7 +2093,7 @@ impl CatalogAddon {
         let cap = self.config.catalog_unchecked_queue;
         let mut q = self.queues.lock().unwrap();
         for r in records.into_iter().rev() {
-            q.records.push_front(Pending::Ready(r));
+            q.records.push_front(Pending::Ready(r, None));
         }
         while q.records.len() > cap {
             q.records.pop_front();
@@ -1826,23 +2101,25 @@ impl CatalogAddon {
         }
     }
 
-    /// Sends the waiting records, oldest first, until one fails for a reason that may pass.
+    /// Sends the waiting records, oldest first, until one fails for a reason that may pass. A
+    /// record that failed so goes back to the head of the queue as its keys only (its documents
+    /// are read from the registry again when it is sent), so the queue holds no documents while
+    /// the add-on keeps failing.
     async fn send_records(&self, router: &Arc<Router>) {
         loop {
             let Some(pending) = self.queues.lock().unwrap().records.pop_front() else {
                 return;
             };
-            let record = match pending {
-                Pending::Ready(record) => record,
+            let (record, origin) = match pending {
+                Pending::Ready(record, origin) => (record, origin),
                 Pending::Keys {
                     ctx,
                     instance,
                     token,
                     at,
-                    keys,
-                    verdicts,
+                    items,
                 } => {
-                    let records = self.keyed_records(&ctx, &instance, token, at, &keys, verdicts);
+                    let records = self.keyed_records(&ctx, &instance, token, at, &items);
                     self.requeue_front(records);
                     continue;
                 }
@@ -1851,21 +2128,36 @@ impl CatalogAddon {
                 continue;
             };
             match router
-                .command_internal(RECORD, payload, CALL_TIMEOUT, HashMap::new())
+                .command_internal_answer(RECORD, payload, CALL_TIMEOUT, HashMap::new())
                 .await
             {
-                Ok(()) => self.metrics.catalog_addon_call("record", "ok"),
+                Ok(answer) => {
+                    self.metrics.catalog_addon_call("record", "ok");
+                    let conflicts = serde_json::from_slice::<RecordAnswer>(&answer)
+                        .map(|a| a.conflicts)
+                        .unwrap_or_default();
+                    for c in conflicts.iter().take(MAX_REASONS) {
+                        warn!(
+                            r#type = %clip_bytes(&c.type_name, MAX_TEXT),
+                            role = %clip_bytes(&c.role, 16),
+                            version = c.version,
+                            recorded = %clip_bytes(&c.recorded_hash, 64),
+                            now = %clip_bytes(&c.hash, 64),
+                            "snodra-catalog holds another content for this version (audited content-changed; accept it in the catalogue)"
+                        );
+                    }
+                }
                 Err(e) if refused(&e) => {
                     self.metrics.catalog_addon_call("record", "refused");
                     warn!(error = %crate::auth::clip(&e.message), "snodra-catalog refused a record; dropped");
                 }
                 Err(e) => {
                     self.metrics.catalog_addon_call("record", outcome(&e));
-                    self.queues
-                        .lock()
-                        .unwrap()
-                        .records
-                        .push_front(Pending::Ready(record));
+                    let back = match origin {
+                        Some(o) => keyed(o, &record),
+                        None => Pending::Ready(record, None),
+                    };
+                    self.queues.lock().unwrap().records.push_front(back);
                     return;
                 }
             }
@@ -1906,8 +2198,29 @@ impl CatalogAddon {
         if docs.is_empty() {
             return true;
         }
-        let Some(answer) = self.check(router, &docs).await else {
-            return false;
+        let answer = match self.check(router, &docs).await {
+            Ok(answer) => answer,
+            Err(CheckFailure::Unavailable) => return false,
+            Err(CheckFailure::Refused(message)) => {
+                // Final: the contracts' last check says so and the session leaves the queue.
+                let reason = refusal_reason(&message);
+                let now = SystemTime::now();
+                let changed: Vec<SubjectKey> = docs
+                    .iter()
+                    .filter_map(|d| {
+                        self.set_last_check(
+                            SubjectKey::of_ref(&d.contract),
+                            LastCheck {
+                                verdict: Some(Verdict::CannotProve),
+                                reasons: vec![reason.clone()],
+                                checked_at: Some(now),
+                            },
+                        )
+                    })
+                    .collect();
+                self.publish(changed);
+                return true;
+            }
         };
         let mut results: HashMap<SubjectKey, CheckResult> = answer
             .results
@@ -1915,10 +2228,11 @@ impl CatalogAddon {
             .map(|r| (SubjectKey::of_ref(&r.contract), r))
             .collect();
         let now = SystemTime::now();
-        let mut verdicts = Vec::with_capacity(docs.len());
-        for doc in &docs {
+        let mut verdicts: Vec<(ContractDoc, Option<Checked>)> = Vec::with_capacity(docs.len());
+        for doc in docs {
             let key = SubjectKey::of_ref(&doc.contract);
             let Some(r) = results.remove(&key) else {
+                verdicts.push((doc, None));
                 continue;
             };
             let reasons: Vec<String> = r
@@ -1963,16 +2277,18 @@ impl CatalogAddon {
                     notice,
                 );
             }
-            verdicts.push(r.verdict);
+            verdicts.push((doc, Some((r.verdict, reasons))));
         }
-        let complete = verdicts.len() == docs.len();
-        let records = self.records(
-            &rfc3339(item.at),
-            docs,
-            if complete { verdicts } else { Vec::new() },
-            !complete,
+        let records = self.records(&rfc3339(item.at), verdicts, true);
+        self.queue_records(
+            records,
+            Some(Origin {
+                ctx: item.ctx.clone(),
+                instance: item.instance.clone(),
+                token: item.token,
+                at: item.at,
+            }),
         );
-        self.queue_records(records);
         true
     }
 
@@ -2263,12 +2579,34 @@ mod tests {
             at: "2026-12-26T10:15:30.123Z".into(),
             contracts: vec![doc],
             verdicts: vec![Verdict::CannotProve],
+            reasons: vec![vec!["payload v1: /: `allOf` is not supported".into()]],
             unchecked: false,
         };
         let v = serde_json::to_value(&record).unwrap();
         assert_eq!(v["hubId"], "hub-1");
         assert_eq!(v["verdicts"], json!(["cannot-prove"]));
+        assert_eq!(
+            v["reasons"][0][0],
+            "payload v1: /: `allOf` is not supported"
+        );
         assert_eq!(v["unchecked"], false);
+        // A verdict or an enforcement this hub does not know is read as cannot-prove, warn.
+        let unknown: CheckAnswer = serde_json::from_value(json!({
+            "results": [{"contract": {"type": "t", "kind": "event", "payloadVersion": 1,
+                "responseVersion": 0}, "verdict": "something-new", "lifecycle": "active"}],
+            "enforcement": "block"
+        }))
+        .unwrap();
+        assert_eq!(unknown.results[0].verdict, Verdict::CannotProve);
+        assert_eq!(unknown.enforcement, Enforcement::Warn);
+        let conflicts: RecordAnswer = serde_json::from_value(json!({"conflicts": [{"type": "t",
+            "role": "payload", "version": 2, "recordedHash": "aa", "hash": "bb"}]}))
+        .unwrap();
+        assert_eq!(conflicts.conflicts[0].recorded_hash, "aa");
+        assert_eq!(
+            serde_json::from_slice::<RecordAnswer>(b"{}").unwrap(),
+            RecordAnswer::default()
+        );
         // An answer as the add-on writes it (chrono times, extra fields ignored).
         let answer: CheckAnswer = serde_json::from_value(json!({
             "results": [{"contract": {"type": "t.A", "kind": "query", "payloadVersion": 1,
@@ -2608,9 +2946,11 @@ mod tests {
                     at: String::new(),
                     contracts: Vec::new(),
                     verdicts: Vec::new(),
+                    reasons: Vec::new(),
                     unchecked: false,
                 })
                 .collect(),
+            None,
         );
         let expansion: Vec<Record> = (0..2)
             .map(|n| Record {
@@ -2618,6 +2958,7 @@ mod tests {
                 at: String::new(),
                 contracts: Vec::new(),
                 verdicts: Vec::new(),
+                reasons: Vec::new(),
                 unchecked: false,
             })
             .collect();
@@ -2625,7 +2966,7 @@ mod tests {
         let q = addon.queues.lock().unwrap();
         assert_eq!(q.records.len(), 3);
         let first = match &q.records[0] {
-            Pending::Ready(r) => r.hub_id.clone(),
+            Pending::Ready(r, _) => r.hub_id.clone(),
             Pending::Keys { .. } => panic!("ready records only"),
         };
         assert_eq!(first, "x1", "the oldest (the head) went first");
@@ -2643,6 +2984,7 @@ mod tests {
             entries,
             policies: Vec::new(),
             at: "2026-12-27T00:00:00Z".into(),
+            truncated: false,
         };
         let retired = LifecycleEntry {
             contract: ContractRef {
@@ -2679,5 +3021,66 @@ mod tests {
         let cut = clip_bytes(&long, MAX_NOTICE_MESSAGE);
         assert!(cut.len() <= MAX_NOTICE_MESSAGE);
         assert!(cut.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn the_last_check_of_a_contract_that_left_goes_at_the_next_sweep() {
+        let addon = addon_with(Config::default());
+        let ctx = ContextId::default();
+        register(&addon, "i1", vec![command("orders.Cancel", r#"{"a":1}"#)]);
+        let key = SubjectKey::Contract(ContractKey {
+            type_name: "orders.Cancel".into(),
+            payload_version: 1,
+            response_version: 1,
+        });
+        let check = LastCheck {
+            verdict: Some(Verdict::New),
+            reasons: Vec::new(),
+            checked_at: None,
+        };
+        addon.set_last_check(key.clone(), check);
+        addon.sweep();
+        assert!(addon.last_check(&key).is_some(), "live: kept");
+        addon.registry.unregister(&ctx, "i1", Instant::now());
+        addon.sweep();
+        assert_eq!(addon.last_check(&key), None, "left: dropped");
+    }
+
+    #[test]
+    fn a_truncated_lifecycle_answer_keeps_the_cache_past_its_last_entry() {
+        let addon = addon_with(Config::default());
+        let entry = |t: &str| LifecycleEntry {
+            contract: ContractRef {
+                type_name: t.into(),
+                kind: RefKind::Event,
+                payload_version: 1,
+                response_version: 0,
+            },
+            lifecycle: LifecycleState::Retired,
+            message: None,
+            retire_at: None,
+        };
+        let key = |t: &str| {
+            SubjectKey::Event(EventKey {
+                type_name: t.into(),
+                payload_version: 1,
+            })
+        };
+        addon.set_lifecycle(&LifecycleAnswer {
+            entries: vec![entry("a"), entry("b"), entry("z")],
+            policies: Vec::new(),
+            at: "2026-12-27T00:00:00Z".into(),
+            truncated: false,
+        });
+        // Cut after "b": "a" left the answer (undeprecated), "z" lies past the cut and stays.
+        addon.set_lifecycle(&LifecycleAnswer {
+            entries: vec![entry("b")],
+            policies: Vec::new(),
+            at: "2026-12-27T00:00:01Z".into(),
+            truncated: true,
+        });
+        assert_eq!(addon.lifecycle(&key("a")), None);
+        assert!(addon.lifecycle(&key("b")).is_some());
+        assert!(addon.lifecycle(&key("z")).is_some());
     }
 }

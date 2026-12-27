@@ -192,6 +192,19 @@ impl Router {
         timeout: Duration,
         headers: HashMap<String, String>,
     ) -> Result<(), RouteError> {
+        self.command_internal_answer(type_name, payload, timeout, headers)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Router::command_internal`] with the reply's payload (empty when it carries none).
+    pub async fn command_internal_answer(
+        self: &Arc<Self>,
+        type_name: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+        headers: HashMap<String, String>,
+    ) -> Result<Vec<u8>, RouteError> {
         let mut sender = InternalSender::open(self, 2);
         let id = uuid::Uuid::new_v4().to_string();
         sender.route(Request {
@@ -207,7 +220,8 @@ impl Router {
         match sender.next(&id).await {
             Some(server_message::Message::Reply(r)) => match r.result {
                 Some(reply::Result::Error(e)) => Err(RouteError::from_proto(e)),
-                Some(reply::Result::Payload(_)) | None => Ok(()),
+                Some(reply::Result::Payload(payload)) => Ok(payload),
+                None => Ok(Vec::new()),
             },
             Some(server_message::Message::Error(e)) => Err(RouteError::from_proto(e)),
             _ => Err(RouteError::session_closed()),

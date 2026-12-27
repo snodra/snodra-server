@@ -24,8 +24,9 @@ pub const SET_POLICY: &str = "snodra.catalog.SetPolicy";
 pub const DEPRECATE: &str = "snodra.catalog.Deprecate";
 pub const UNDEPRECATE: &str = "snodra.catalog.Undeprecate";
 pub const RETIRE: &str = "snodra.catalog.Retire";
+pub const ACCEPT: &str = "snodra.catalog.Accept";
 pub const QUERIES: [&str; 4] = [CHECK, HISTORY, LIFECYCLE, AUDIT];
-pub const COMMANDS: [&str; 5] = [RECORD, SET_POLICY, DEPRECATE, UNDEPRECATE, RETIRE];
+pub const COMMANDS: [&str; 6] = [RECORD, SET_POLICY, DEPRECATE, UNDEPRECATE, RETIRE, ACCEPT];
 
 /// How the fake answers one request.
 pub enum Answer {

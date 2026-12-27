@@ -243,6 +243,11 @@ impl Refusal {
     }
 }
 
+/// The longest contract type a `Register` may declare (the catalogue add-on's bound).
+pub const MAX_CONTRACT_TYPE_BYTES: usize = 1024;
+/// The longest `Register.instance_id` (the catalogue add-on's bound).
+pub const MAX_INSTANCE_ID_BYTES: usize = 4096;
+
 /// The key of a declared contract, a version of 0 read as 1.
 fn contract_key(c: &MessageContract) -> ContractKey {
     ContractKey {
@@ -282,6 +287,45 @@ fn event_schema_error(e: &EventContract, err: &CatalogError) -> Refusal {
 /// registry's own checks (kind agreement with the lists, one contract per type, live conflicts)
 /// run atomically in [`Registry::register_contracts`].
 fn validated_registration(reg: &Register) -> Result<RegisteredTypes, Refusal> {
+    // What the snodra-catalog add-on refuses is refused here first, naming the limit, so a
+    // registration it could never judge is not accepted to fail its checks later.
+    if reg.instance_id.len() > MAX_INSTANCE_ID_BYTES {
+        return Err(Refusal::new(
+            "invalid_register",
+            Status::invalid_argument(format!(
+                "Register.instance_id is longer than {MAX_INSTANCE_ID_BYTES} bytes"
+            )),
+        ));
+    }
+    let versions = reg
+        .contracts
+        .iter()
+        .map(|c| (c.r#type.as_str(), c.payload_version.max(c.response_version)))
+        .chain(
+            reg.event_contracts
+                .iter()
+                .map(|e| (e.r#type.as_str(), e.payload_version)),
+        );
+    for (type_name, version) in versions {
+        if type_name.len() > MAX_CONTRACT_TYPE_BYTES {
+            return Err(Refusal::new(
+                "invalid_contract",
+                Status::invalid_argument(format!(
+                    "a contract type is longer than {MAX_CONTRACT_TYPE_BYTES} bytes"
+                )),
+            ));
+        }
+        if version > i32::MAX as u32 {
+            return Err(Refusal::new(
+                "invalid_contract",
+                Status::invalid_argument(format!(
+                    "{}: a contract version is at most {}",
+                    crate::auth::clip(type_name),
+                    i32::MAX
+                )),
+            ));
+        }
+    }
     let mut contracts = Vec::with_capacity(reg.contracts.len());
     for c in &reg.contracts {
         let kind = match c.kind() {
@@ -1806,6 +1850,38 @@ mod tests {
             vec![],
         );
         assert!(validated_registration(&ok).is_ok());
+        // The catalogue add-on's bounds: a type name, a version, an instance id.
+        let long_type = "t".repeat(MAX_CONTRACT_TYPE_BYTES + 1);
+        let mut high = message_contract("orders.PlaceOrder", br#"{"a":1}"#, br#"{"r":1}"#);
+        high.payload_version = i32::MAX as u32 + 1;
+        for (reg, needle) in [
+            (
+                register_with(
+                    "i1",
+                    "orders",
+                    vec![message_contract(&long_type, br#"{"a":1}"#, br#"{"r":1}"#)],
+                    vec![],
+                ),
+                "longer than 1024 bytes",
+            ),
+            (
+                register_with("i1", "orders", vec![high], vec![]),
+                "a contract version is at most 2147483647",
+            ),
+            (
+                register_with(
+                    &"i".repeat(MAX_INSTANCE_ID_BYTES + 1),
+                    "orders",
+                    vec![],
+                    vec![],
+                ),
+                "longer than 4096 bytes",
+            ),
+        ] {
+            let status = validated_registration(&reg).unwrap_err().status;
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().contains(needle), "{}", status.message());
+        }
         let bad = register_with(
             "i1",
             "orders",

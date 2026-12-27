@@ -1091,7 +1091,7 @@ async fn api_catalog_policy(
     forward_admin(s, catalog_addon::SET_POLICY, payload, actor).await
 }
 
-/// `POST /api/v1/catalog/lifecycle/{deprecate|undeprecate|retire}`.
+/// `POST /api/v1/catalog/lifecycle/{deprecate|undeprecate|retire|accept}`.
 async fn api_catalog_lifecycle(
     State(s): State<HttpState>,
     Path(action): Path<String>,
@@ -1101,7 +1101,10 @@ async fn api_catalog_lifecycle(
     if !s.config.catalog {
         return catalog_off();
     }
-    if !matches!(action.as_str(), "deprecate" | "undeprecate" | "retire") {
+    if !matches!(
+        action.as_str(),
+        "deprecate" | "undeprecate" | "retire" | "accept"
+    ) {
         return error_json(StatusCode::NOT_FOUND, "no such catalogue action");
     }
     let (actor, body) = match admit_catalog_admin(&s, &headers, body).await {
@@ -1126,6 +1129,17 @@ async fn api_catalog_lifecycle(
             Ok(b) => (
                 catalog_addon::UNDEPRECATE,
                 serde_json::to_vec(&catalog_addon::Undeprecate {
+                    contract: b.contract,
+                    actor: None,
+                    hub_id: None,
+                }),
+            ),
+            Err(e) => return bad_body(e),
+        },
+        "accept" => match serde_json::from_slice::<ContractBody>(&body) {
+            Ok(b) => (
+                catalog_addon::ACCEPT,
+                serde_json::to_vec(&catalog_addon::Accept {
                     contract: b.contract,
                     actor: None,
                     hub_id: None,

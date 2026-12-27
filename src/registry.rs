@@ -1765,6 +1765,25 @@ impl Registry {
         (contracts, events)
     }
 
+    /// Which of `contracts` and `events` are live now, under one lock.
+    pub fn live_keys(
+        &self,
+        contracts: &[ContractKey],
+        events: &[EventKey],
+    ) -> (Vec<bool>, Vec<bool>) {
+        let inner = self.inner.lock().unwrap();
+        (
+            contracts
+                .iter()
+                .map(|k| inner.contracts.contains_key(k))
+                .collect(),
+            events
+                .iter()
+                .map(|k| inner.events.contains_key(k))
+                .collect(),
+        )
+    }
+
     /// Whether an instance other than `instance` serves the live contract `key`.
     pub fn served_by_others(&self, key: &ContractKey, instance: &str) -> bool {
         let inner = self.inner.lock().unwrap();

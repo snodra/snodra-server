@@ -1625,6 +1625,7 @@ async fn admin_action_is_forwarded_with_actor() {
     assert_eq!(seen[0]["contract"], place_ref());
     for (action, token, actor) in [
         ("undeprecate", "tok-admin", "platform-admin"),
+        ("accept", "tok-admin", "platform-admin"),
         ("retire", "tok-admin", "platform-admin"),
     ] {
         let (status, body) = http_json(
@@ -1642,10 +1643,10 @@ async fn admin_action_is_forwarded_with_actor() {
         } else {
             assert_eq!(status, 200, "{body}");
         }
-        let t = if action == "retire" {
-            catalog::RETIRE
-        } else {
-            catalog::UNDEPRECATE
+        let t = match action {
+            "retire" => catalog::RETIRE,
+            "accept" => catalog::ACCEPT,
+            _ => catalog::UNDEPRECATE,
         };
         assert_eq!(fake.of(t)[0]["actor"], actor);
     }
@@ -1800,4 +1801,205 @@ async fn an_admin_action_answers_without_waiting_for_the_lifecycle_reading() {
         started.elapsed()
     );
     assert_eq!(fake.of(catalog::RETIRE).len(), 1);
+}
+
+#[tokio::test]
+async fn a_late_check_the_addon_refuses_leaves_the_queue_as_not_proved() {
+    let (addr, http) = hub(config()).await;
+    let first = FakeCatalog::start(addr, defaults).await;
+    wait_for_state(http, "live").await;
+    first.disconnect();
+    wait_for_state(http, "lost").await;
+    let mut early = register_orders(addr).await;
+    early.expect_ack().await;
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 1);
+    // The add-on is back and refuses every check: the queue still drains, the head never
+    // blocks it.
+    let second = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Refuse("INVALID_REQUEST", "payloadSchema is too large".into()),
+        _ => defaults(t, r),
+    })
+    .await;
+    second.wait_for(catalog::CHECK, 1).await;
+    for _ in 0..200 {
+        if addon_view(http).await["uncheckedRegistrations"] == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 0);
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    let check = &view["entries"][0]["lastCheck"];
+    assert_eq!(check["verdict"], "cannot-prove", "{view}");
+    assert!(
+        check["reasons"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("refused by snodra-catalog: payloadSchema is too large"),
+        "{check}"
+    );
+    // A check refused at registration accepts it as not proved, never queued.
+    let mut other = FakeClient::connect(addr).await;
+    let mut reg = orders(&other.instance_id, "billing", None);
+    reg.event_contracts.clear();
+    reg.command_types = vec!["billing.Charge".into()];
+    reg.contracts[0].r#type = "billing.Charge".into();
+    other.send_raw_register(reg).await;
+    other.expect_ack().await;
+    second.wait_for(catalog::CHECK, 2).await;
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 0);
+    drop(early);
+}
+
+#[tokio::test]
+async fn an_accept_makes_the_last_check_compatible() {
+    let (addr, http) = hub(Config {
+        dashboard_write_token: Some(snodra_server::auth::Secret::new(WRITE)),
+        ..config()
+    })
+    .await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Json(verdicts(r, "incompatible", &["payload v1: /x"], "warn")),
+        _ => defaults(t, r),
+    })
+    .await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    let place = |v: &Value| {
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == PLACE)
+            .cloned()
+            .unwrap()
+    };
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let entry = place(&serde_json::from_str(&body).unwrap());
+    assert_eq!(entry["lastCheck"]["verdict"], "incompatible");
+    // The verdict and its reasons are recorded for the add-on to keep.
+    let records = fake.wait_for(catalog::RECORD, 1).await;
+    assert_eq!(records[0]["verdicts"][0], "incompatible");
+    assert_eq!(records[0]["reasons"][0], json!(["payload v1: /x"]));
+    let (status, body) = http_json(
+        http,
+        "POST",
+        "/api/v1/catalog/lifecycle/accept",
+        Some(WRITE),
+        Some(json!({"contract": place_ref(), "actor": "forged"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let seen = fake.of(catalog::ACCEPT);
+    assert_eq!(seen[0]["actor"], "write-token");
+    assert_eq!(seen[0]["contract"], place_ref());
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let entry = place(&serde_json::from_str(&body).unwrap());
+    assert_eq!(entry["lastCheck"]["verdict"], "compatible", "{entry}");
+    assert_eq!(entry["lastCheck"]["reasons"][0], "accepted by write-token");
+}
+
+#[tokio::test]
+async fn a_failing_record_waits_as_its_keys_and_is_sent_with_the_documents() {
+    let (addr, _http) = hub(config()).await;
+    let fail = Arc::new(AtomicBool::new(true));
+    let fake = {
+        let fail = Arc::clone(&fail);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::RECORD if fail.load(Ordering::SeqCst) => {
+                Answer::Refuse("UNAVAILABLE", "the catalogue's database failed".into())
+            }
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    fake.wait_for(catalog::RECORD, 2).await;
+    fail.store(false, Ordering::SeqCst);
+    // Once the add-on records again, the documents are read from the registry and sent.
+    for _ in 0..300 {
+        let ok = fake.of(catalog::RECORD).len();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if fake.of(catalog::RECORD).len() == ok && ok >= 3 {
+            break;
+        }
+    }
+    let last = fake.of(catalog::RECORD).pop().unwrap();
+    assert_eq!(last["contracts"][0]["instance"], pod.instance_id.as_str());
+    assert!(last["contracts"][0]["payloadSchema"].is_object(), "{last}");
+    assert_eq!(last["verdicts"][0], "new");
+}
+
+#[tokio::test]
+async fn a_late_incompatible_verdict_refuses_new_pods_until_an_admin_accepts_it() {
+    let (addr, http) = hub(Config {
+        dashboard_write_token: Some(snodra_server::auth::Secret::new(WRITE)),
+        ..config()
+    })
+    .await;
+    let first = FakeCatalog::start(addr, defaults).await;
+    wait_for_state(http, "live").await;
+    first.disconnect();
+    wait_for_state(http, "lost").await;
+    // Registered unchecked while the add-on is away.
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    // The add-on comes back: as snodra-catalog does, it keeps the recorded verdict and answers
+    // it for the same documents until an Accept.
+    let accepted = Arc::new(AtomicBool::new(false));
+    let fake = {
+        let accepted = Arc::clone(&accepted);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::CHECK if accepted.load(Ordering::SeqCst) => {
+                Answer::Json(verdicts(r, "compatible", &[], "refuse"))
+            }
+            catalog::CHECK => Answer::Json(verdicts(
+                r,
+                "incompatible",
+                &["payload v1: /properties/id: required by the reader"],
+                "refuse",
+            )),
+            catalog::ACCEPT => {
+                accepted.store(true, Ordering::SeqCst);
+                Answer::Json(json!({}))
+            }
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    // The late check is recorded with its verdict and reasons.
+    let records = fake.wait_for(catalog::RECORD, 1).await;
+    assert_eq!(records[0]["verdicts"][0], "incompatible");
+    assert!(
+        records[0]["reasons"][0][0]
+            .as_str()
+            .unwrap()
+            .contains("/properties/id")
+    );
+    expect_notice(&mut pod).await;
+    // A new pod with the same documents, on another instance: refused (the first pod is live
+    // with them, so the check is asked only once it leaves).
+    drop(pod);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut refused = register_orders(addr).await;
+    let status = refused.expect_closed().await;
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    assert!(
+        status.message().contains("incompatible"),
+        "{}",
+        status.message()
+    );
+    let (status, body) = http_json(
+        http,
+        "POST",
+        "/api/v1/catalog/lifecycle/accept",
+        Some(WRITE),
+        Some(json!({"contract": place_ref()})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let mut ok = register_orders(addr).await;
+    ok.expect_ack().await;
 }

@@ -477,7 +477,7 @@ pub struct Rights<'a> {
     /// them.
     pub catalog: bool,
     /// Sending the catalogue's admin commands (`SetPolicy`, `Deprecate`, `Undeprecate`,
-    /// `Retire`) and `Audit`, and the catalogue actions of the HTTP API.
+    /// `Retire`, `Accept`) and `Audit`, and the catalogue actions of the HTTP API.
     pub catalog_admin: bool,
 }
 
@@ -3319,6 +3319,7 @@ catalog-admin = true
             "Deprecate",
             "Undeprecate",
             "Retire",
+            "Accept",
             "Later",
         ] {
             assert_eq!(
