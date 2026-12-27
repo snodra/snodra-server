@@ -291,10 +291,11 @@ async fn require_token(
 /// CORS for `/api/v1/*`: a request whose `Origin` is exactly one of the peer origins
 /// gets it back in `Access-Control-Allow-Origin` (never a wildcard, never credentials), so a
 /// peer hub's dashboard can merge this hub in the browser. A preflight (`OPTIONS` with
-/// `Access-Control-Request-Method`) is answered 204 for a peer asking for `GET`, else 403. Other
-/// origins get no CORS header, so the browser keeps the answer from their scripts. `POST` and
-/// `DELETE` (the processor controls) and `PUT` (a catalogue policy) are allowed like `GET`: the page sends its control
-/// calls to the hub that served it, but a peer's page or a tool in a peer's origin may too.
+/// `Access-Control-Request-Method`) is answered 204 for a peer asking for `GET`, `POST`, `PUT` or
+/// `DELETE`, else 403. Other origins get no CORS header, so the browser keeps the answer from
+/// their scripts. `POST` (the processor controls, a catalogue lifecycle action), `DELETE` (a dead-letter
+/// discard) and `PUT` (a catalogue policy) are allowed like `GET`: the page sends its control calls to the hub that
+/// served it, but a peer's page or a tool in a peer's origin may too.
 async fn cors(
     State(peers): State<Arc<[String]>>,
     request: axum::extract::Request,
@@ -947,15 +948,15 @@ async fn api_catalog_audit(State(s): State<HttpState>, Query(q): Query<AuditQuer
     }
 }
 
-/// Judges the write credential of a catalogue action as [`admit_control`] judges a processor
-/// control, on the `catalog-admin` right, and reads its body. `Ok` carries the actor the add-on
-/// records: `write-token` or the service of the ACL entry.
 /// Whether the catalogue actions are configured at all: a dashboard write token, or an ACL entry
 /// with `catalog-admin = true`. Without either they answer 403 disabled.
 fn catalog_admin_configured(s: &HttpState) -> bool {
     s.config.dashboard_write_token.is_some() || s.auth.catalog_admin_configured()
 }
 
+/// Judges the write credential of a catalogue action as [`admit_control`] judges a processor
+/// control, on the `catalog-admin` right, and reads its body. `Ok` carries the actor the add-on
+/// records: `write-token` or the service of the ACL entry.
 async fn admit_catalog_admin(
     s: &HttpState,
     headers: &HeaderMap,
