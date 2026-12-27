@@ -293,7 +293,7 @@ async fn require_token(
 /// peer hub's dashboard can merge this hub in the browser. A preflight (`OPTIONS` with
 /// `Access-Control-Request-Method`) is answered 204 for a peer asking for `GET`, else 403. Other
 /// origins get no CORS header, so the browser keeps the answer from their scripts. `POST` and
-/// `DELETE` (the processor controls) are allowed like `GET`: the page sends its control
+/// `DELETE` (the processor controls) and `PUT` (a catalogue policy) are allowed like `GET`: the page sends its control
 /// calls to the hub that served it, but a peer's page or a tool in a peer's origin may too.
 async fn cors(
     State(peers): State<Arc<[String]>>,
@@ -314,7 +314,7 @@ async fn cors(
         let allowed = request
             .headers()
             .get(header::ACCESS_CONTROL_REQUEST_METHOD)
-            .is_some_and(|m| m == "GET" || m == "POST" || m == "DELETE");
+            .is_some_and(|m| m == "GET" || m == "POST" || m == "PUT" || m == "DELETE");
         if origin.is_none() || !allowed {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -322,7 +322,7 @@ async fn cors(
         let h = r.headers_mut();
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, DELETE"),
+            HeaderValue::from_static("GET, POST, PUT, DELETE"),
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -394,7 +394,8 @@ async fn api_catalog(State(s): State<HttpState>) -> Response {
     fresh_json(
         CatalogView::of(&s.registry.catalog(), &s.registry.events())
             .with_conflicts(conflicts)
-            .with_addon(s.router.catalog_addon()),
+            .with_addon(s.router.catalog_addon())
+            .with_catalog_admin(catalog_admin_configured(&s)),
     )
 }
 
@@ -416,7 +417,10 @@ async fn api_catalog_type(State(s): State<HttpState>, Path(type_name): Path<Stri
             "no live contract or event for this type",
         );
     }
-    fresh_json(view.with_addon(s.router.catalog_addon()))
+    fresh_json(
+        view.with_addon(s.router.catalog_addon())
+            .with_catalog_admin(catalog_admin_configured(&s)),
+    )
 }
 
 async fn api_settings(State(s): State<HttpState>) -> Response {
@@ -946,13 +950,19 @@ async fn api_catalog_audit(State(s): State<HttpState>, Query(q): Query<AuditQuer
 /// Judges the write credential of a catalogue action as [`admit_control`] judges a processor
 /// control, on the `catalog-admin` right, and reads its body. `Ok` carries the actor the add-on
 /// records: `write-token` or the service of the ACL entry.
+/// Whether the catalogue actions are configured at all: a dashboard write token, or an ACL entry
+/// with `catalog-admin = true`. Without either they answer 403 disabled.
+fn catalog_admin_configured(s: &HttpState) -> bool {
+    s.config.dashboard_write_token.is_some() || s.auth.catalog_admin_configured()
+}
+
 async fn admit_catalog_admin(
     s: &HttpState,
     headers: &HeaderMap,
     body: Body,
 ) -> Result<(String, Bytes), Box<Response>> {
     let write = s.config.dashboard_write_token.as_ref();
-    if write.is_none() && !s.auth.catalog_admin_configured() {
+    if !catalog_admin_configured(s) {
         return Err(Box::new(error_json(
             StatusCode::FORBIDDEN,
             "catalogue actions are disabled",
@@ -2055,7 +2065,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": true, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0, "policies": []}})
+            serde_json::json!({"enabled": true, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0, "policies": [], "policiesTruncated": false, "catalogAdmin": false}})
         );
 
         register_catalogue(&s);
@@ -2400,7 +2410,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0, "policies": []}})
+            serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0, "policies": [], "policiesTruncated": false, "catalogAdmin": false}})
         );
         let (status, json) = get_json(&app, "/api/v1/catalog/orders.PlaceOrder").await;
         assert_eq!(status, StatusCode::NOT_FOUND);

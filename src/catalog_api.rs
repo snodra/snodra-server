@@ -181,9 +181,18 @@ pub struct AddonView {
     /// Registrations admitted without the add-on's compatibility check.
     pub unchecked_registrations: u64,
     /// The compatibility policies set per type, from the hub's last lifecycle reading, sorted by
-    /// type; a type without one follows the add-on's default policy.
+    /// type, at most [`MAX_POLICIES_SHOWN`]; a type without one follows the add-on's default
+    /// policy.
     pub policies: Vec<PolicyView>,
+    /// More types have a policy of their own than `policies` lists.
+    pub policies_truncated: bool,
+    /// Whether this hub takes the catalogue actions at all: a dashboard write token is set, or
+    /// the ACL has an entry with `catalog-admin = true` (otherwise they answer 403 disabled).
+    pub catalog_admin: bool,
 }
+
+/// The most per-type policies the catalogue view lists (it is read on every refresh).
+pub const MAX_POLICIES_SHOWN: usize = 1000;
 
 /// One type's compatibility policy.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -200,6 +209,8 @@ impl AddonView {
             state: "absent",
             unchecked_registrations: 0,
             policies: Vec::new(),
+            policies_truncated: false,
+            catalog_admin: false,
         }
     }
 }
@@ -314,14 +325,17 @@ impl CatalogView {
     /// The view with what the snodra-catalog add-on's caches say: its state, the registrations
     /// accepted unchecked, and each entry's lifecycle and last check.
     pub fn with_addon(mut self, addon: &CatalogAddon) -> Self {
+        let policies = addon.policies();
         self.addon = AddonView {
             state: addon.state().as_str(),
             unchecked_registrations: addon.unchecked_registrations(),
-            policies: addon
-                .policies()
+            policies_truncated: policies.len() > MAX_POLICIES_SHOWN,
+            policies: policies
                 .into_iter()
+                .take(MAX_POLICIES_SHOWN)
                 .map(|(type_name, policy)| PolicyView { type_name, policy })
                 .collect(),
+            catalog_admin: false,
         };
         for e in &mut self.entries {
             e.lifecycle = LifecycleView::of(
@@ -342,6 +356,13 @@ impl CatalogView {
                 }),
             );
         }
+        self
+    }
+
+    /// The view saying whether this hub takes the catalogue actions (see
+    /// [`AddonView::catalog_admin`]).
+    pub fn with_catalog_admin(mut self, configured: bool) -> Self {
+        self.addon.catalog_admin = configured;
         self
     }
 
@@ -498,7 +519,7 @@ mod tests {
         let json = serde_json::to_string(&CatalogView::of(&[], &[])).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":true,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0,"policies":[]}}"#
+            r#"{"enabled":true,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0,"policies":[],"policiesTruncated":false,"catalogAdmin":false}}"#
         );
     }
 
@@ -507,7 +528,7 @@ mod tests {
         let json = serde_json::to_string(&CatalogView::disabled()).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":false,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0,"policies":[]}}"#
+            r#"{"enabled":false,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0,"policies":[],"policiesTruncated":false,"catalogAdmin":false}}"#
         );
     }
 

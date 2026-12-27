@@ -1735,3 +1735,69 @@ async fn admin_without_addon_is_503() {
     let (status, body) = http_json(http, "POST", path, Some(WRITE), body()).await;
     assert_eq!(status, 503, "{body}");
 }
+
+#[tokio::test]
+async fn the_catalogue_says_whether_its_actions_are_configured() {
+    let catalog_admin = |http| async move {
+        let (_, v) = http_json(http, "GET", "/api/v1/catalog", Some(READ), None).await;
+        v["addon"]["catalogAdmin"].clone()
+    };
+    // A write token.
+    let (_, http, _dir) = admin_hub(Some(WRITE)).await;
+    assert_eq!(catalog_admin(http).await, json!(true));
+    // No write token, but an ACL entry with catalog-admin.
+    let (_, http, _dir) = admin_hub(None).await;
+    assert_eq!(catalog_admin(http).await, json!(true));
+    // Neither: the page hides the actions.
+    let (_, http) = hub(config()).await;
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["addon"]["catalogAdmin"], json!(false));
+}
+
+#[tokio::test]
+async fn the_catalogue_lists_at_most_a_thousand_policies() {
+    let (addr, http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::LIFECYCLE => {
+            let policies: Vec<Value> = (0..1001)
+                .map(|n| json!({"type": format!("t.T{n:04}"), "policy": "FULL"}))
+                .collect();
+            Answer::Json(json!({"entries": [], "policies": policies, "at": "2026-12-27T00:00:00Z"}))
+        }
+        _ => defaults(t, r),
+    })
+    .await;
+    wait_for_lifecycle(&fake, 1).await;
+    let addon = addon_view(http).await;
+    assert_eq!(addon["policies"].as_array().unwrap().len(), 1000);
+    assert_eq!(addon["policies"][0]["type"], "t.T0000");
+    assert_eq!(addon["policiesTruncated"], json!(true));
+}
+
+#[tokio::test]
+async fn an_admin_action_answers_without_waiting_for_the_lifecycle_reading() {
+    let (addr, http, _dir) = admin_hub(Some(WRITE)).await;
+    let fake = admin_fake(addr, |t, r| match t {
+        catalog::LIFECYCLE => Answer::Delay(Duration::from_secs(3), Box::new(defaults(t, r))),
+        _ => defaults(t, r),
+    })
+    .await;
+    wait_for_state_read(http, "live").await;
+    let started = Instant::now();
+    let (status, body) = http_json(
+        http,
+        "POST",
+        "/api/v1/catalog/lifecycle/retire",
+        Some(WRITE),
+        Some(json!({"contract": place_ref()})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(fake.of(catalog::RETIRE).len(), 1);
+}

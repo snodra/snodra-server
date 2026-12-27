@@ -29,7 +29,7 @@
 //! (unknown fields are dropped), clipped before it reaches a log line or a `Notice`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -636,7 +636,7 @@ pub enum AdminError {
 fn outcome(e: &RouteError) -> &'static str {
     match e.code {
         ErrorCode::Timeout => "timeout",
-        ErrorCode::HandlerError if refused(e) => "refused",
+        _ if refused(e) => "refused",
         _ => "unavailable",
     }
 }
@@ -772,6 +772,11 @@ pub struct CatalogAddon {
     policies: RwLock<HashMap<String, String>>,
     /// The lifecycle the watchers were last told, as it read then: a refresh compares with it.
     published: Mutex<HashMap<SubjectKey, (LifecycleState, LifecycleInfo)>>,
+    /// The number of the next `Lifecycle` reading, taken when its query is sent.
+    lifecycle_reads: AtomicU64,
+    /// The number of the reading the cache holds: an answer to an older query that lands after a
+    /// newer one (a worker refresh overtaken by an admin action's) is ignored.
+    lifecycle_applied: Mutex<u64>,
     queues: Mutex<Queues>,
     /// Per session (instance, token): the number of its latest `Register`, so a check of an older
     /// one that finishes late is ignored.
@@ -801,6 +806,8 @@ impl CatalogAddon {
             last_checks: Mutex::new(HashMap::new()),
             policies: RwLock::new(HashMap::new()),
             published: Mutex::new(HashMap::new()),
+            lifecycle_reads: AtomicU64::new(1),
+            lifecycle_applied: Mutex::new(0),
             queues: Mutex::new(Queues::default()),
             generations: Mutex::new(HashMap::new()),
             throttle: Mutex::new(HashMap::new()),
@@ -933,9 +940,28 @@ impl CatalogAddon {
     /// the watchers about every live contract whose lifecycle changed, a retirement date that
     /// passed since the last reading included.
     pub fn set_lifecycle(&self, answer: &LifecycleAnswer) {
+        let read = self.next_lifecycle_read();
+        self.apply_lifecycle(read, answer);
+    }
+
+    /// The number of a `Lifecycle` reading about to be sent: newer than every earlier one.
+    pub fn next_lifecycle_read(&self) -> u64 {
+        self.lifecycle_reads.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// [`CatalogAddon::set_lifecycle`] with the answer of reading `read`; false (nothing changed)
+    /// when the cache already holds a newer reading.
+    pub fn apply_lifecycle(&self, read: u64, answer: &LifecycleAnswer) -> bool {
         // Held throughout, so two readings (the worker's and an admin action's) never interleave
         // and each change is told once. Lock order: this one, then the registry's.
         let mut published = self.published.lock().unwrap();
+        {
+            let mut applied = self.lifecycle_applied.lock().unwrap();
+            if read <= *applied {
+                return false;
+            }
+            *applied = read;
+        }
         let now = SystemTime::now();
         self.replace_lifecycle(answer);
         *self.policies.write().unwrap() = answer
@@ -950,6 +976,7 @@ impl CatalogAddon {
             })
             .collect();
         self.publish_lifecycle(&mut published, now);
+        true
     }
 
     /// Tells the watchers about every contract whose lifecycle as read at `now` differs from what
@@ -1648,13 +1675,16 @@ impl CatalogAddon {
 
     /// Reads the lifecycle into the cache; false when the add-on did not answer.
     pub async fn refresh_lifecycle(&self, router: &Arc<Router>) -> bool {
+        let read = self.next_lifecycle_read();
         let answer = router
             .query_internal(LIFECYCLE, b"{}".to_vec(), CALL_TIMEOUT, HashMap::new())
             .await;
         match answer.map(|b| serde_json::from_slice::<LifecycleAnswer>(&b)) {
             Ok(Ok(a)) => {
                 self.metrics.catalog_addon_call("lifecycle", "ok");
-                self.set_lifecycle(&a);
+                if !self.apply_lifecycle(read, &a) {
+                    debug!("an older snodra.catalog.Lifecycle answer than the cache's ignored");
+                }
                 true
             }
             Ok(Err(e)) => {
@@ -1696,10 +1726,11 @@ impl CatalogAddon {
 
     /// An admin command the dashboard forwards (`SetPolicy`, `Deprecate`, `Undeprecate`,
     /// `Retire`), with `actor` and this hub's id written into it. Once the add-on accepted it the
-    /// lifecycle is read again at once, so this hub enforces it and its watchers hear of it
-    /// without waiting for the next refresh.
+    /// lifecycle is read again at once, in the background (the action answers without waiting for
+    /// it), so this hub enforces it and its watchers hear of it without waiting for the next
+    /// refresh.
     pub async fn admin_command(
-        &self,
+        self: &Arc<Self>,
         router: &Arc<Router>,
         type_name: &'static str,
         payload: &[u8],
@@ -1716,7 +1747,8 @@ impl CatalogAddon {
         {
             Ok(()) => {
                 self.metrics.catalog_addon_call("admin", "ok");
-                self.refresh_lifecycle(router).await;
+                let (addon, router) = (Arc::clone(self), Arc::clone(router));
+                tokio::spawn(async move { addon.refresh_lifecycle(&router).await });
                 Ok(())
             }
             Err(e) => Err(self.admin_error("admin", &e)),
@@ -2376,6 +2408,7 @@ mod tests {
         assert!(!refused(&err(ErrorCode::HandlerError, b"garbage")));
         assert!(!refused(&err(ErrorCode::NoHandler, b"")));
         assert_eq!(outcome(&err(ErrorCode::Timeout, b"")), "timeout");
+        assert_eq!(outcome(&err(ErrorCode::InvalidRequest, b"")), "refused");
         assert_eq!(outcome(&err(ErrorCode::NoHandler, b"")), "unavailable");
         assert_eq!(
             outcome(&err(
@@ -2596,6 +2629,48 @@ mod tests {
             Pending::Keys { .. } => panic!("ready records only"),
         };
         assert_eq!(first, "x1", "the oldest (the head) went first");
+    }
+
+    #[test]
+    fn an_older_lifecycle_answer_never_overwrites_a_newer_one() {
+        let addon = addon_with(Config::default());
+        let key = SubjectKey::Contract(ContractKey {
+            type_name: "orders.PlaceOrder".into(),
+            payload_version: 1,
+            response_version: 1,
+        });
+        let answer = |entries: Vec<LifecycleEntry>| LifecycleAnswer {
+            entries,
+            policies: Vec::new(),
+            at: "2026-12-27T00:00:00Z".into(),
+        };
+        let retired = LifecycleEntry {
+            contract: ContractRef {
+                type_name: "orders.PlaceOrder".into(),
+                kind: RefKind::Command,
+                payload_version: 1,
+                response_version: 1,
+            },
+            lifecycle: LifecycleState::Retired,
+            message: None,
+            retire_at: None,
+        };
+        // The worker's reading is sent first, an admin action's second; the second lands first.
+        let worker = addon.next_lifecycle_read();
+        let action = addon.next_lifecycle_read();
+        assert!(addon.apply_lifecycle(action, &answer(vec![retired])));
+        assert!(
+            !addon.apply_lifecycle(worker, &answer(vec![])),
+            "stale answer ignored"
+        );
+        assert_eq!(
+            addon.lifecycle(&key).map(|i| i.state),
+            Some(LifecycleState::Retired)
+        );
+        // A newer reading still applies.
+        let next = addon.next_lifecycle_read();
+        assert!(addon.apply_lifecycle(next, &answer(vec![])));
+        assert_eq!(addon.lifecycle(&key), None);
     }
 
     #[test]

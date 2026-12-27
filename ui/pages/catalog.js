@@ -128,6 +128,9 @@ export default {
     let auditError = null;
     let auditNext = null;
     let busy = false;
+    // A page of the history or the audit is being read: a second press waits for it.
+    let readingHistory = false;
+    let readingAudit = false;
 
     const search = h('input', {
       type: 'search', value: query, placeholder: 'Filter by type or service',
@@ -202,6 +205,9 @@ export default {
 
     /** Reads the next page of the history (or the first, with `again`). */
     const loadHistory = async (again) => {
+      if (readingHistory) return;
+      readingHistory = true;
+      if (!again) draw(true);
       const after = again ? null : historyNext;
       try {
         const page = await ctx.api.get(`catalog/history?limit=${PAGE}${after ? `&after=${encodeURIComponent(after)}` : ''}`);
@@ -210,11 +216,16 @@ export default {
         historyError = null;
       } catch (error) {
         historyError = readFailure(error);
+      } finally {
+        readingHistory = false;
       }
       draw(true);
     };
 
     const loadAudit = async (again) => {
+      if (readingAudit) return;
+      readingAudit = true;
+      if (!again) draw(true);
       const before = again ? null : auditNext;
       try {
         const page = await ctx.api.get(`catalog/audit?limit=${PAGE}${before ? `&before=${before}` : ''}`);
@@ -223,6 +234,8 @@ export default {
         auditError = null;
       } catch (error) {
         auditError = readFailure(error);
+      } finally {
+        readingAudit = false;
       }
       draw(true);
     };
@@ -466,7 +479,7 @@ export default {
       }
       const rows = historyRows(history, last).filter(matches);
       const more = historyNext
-        ? h('button', { type: 'button', on: { click: () => loadHistory(false) } }, 'Read older versions')
+        ? h('button', { type: 'button', disabled: readingHistory, on: { click: () => loadHistory(false) } }, 'Read older versions')
         : null;
       if (!rows.length) {
         fill(historyBody, h('p', { class: 'empty' }, history.length
@@ -511,7 +524,10 @@ export default {
     const renderPolicies = (writable) => {
       const list = last.addon?.policies || [];
       policiesCard.hidden = !list.length;
-      fill(policiesBody, list.length ? table('Compatibility policies',
+      const truncated = last.addon?.policiesTruncated
+        ? h('p', { class: 'note' }, `Showing the first ${list.length} types with a policy of their own.`)
+        : null;
+      fill(policiesBody, truncated, list.length ? table('Compatibility policies',
         writable ? ['Type', 'Policy', 'Actions'] : ['Type', 'Policy'],
         list.slice(0, MAX_ROWS).map((p) => [
           { class: 'mono', content: p.type },
@@ -551,7 +567,7 @@ export default {
           ];
         })),
       auditNext !== null
-        ? h('button', { type: 'button', on: { click: () => loadAudit(false) } }, 'Read older entries')
+        ? h('button', { type: 'button', disabled: readingAudit, on: { click: () => loadAudit(false) } }, 'Read older entries')
         : null);
     };
 
@@ -582,9 +598,11 @@ export default {
       contractsView.hidden = !enabled || onAudit;
       auditCard.hidden = !onAudit;
       historyCard.hidden = !present;
-      // The actions show only to a tab holding a write credential, while the add-on can take them.
-      const writable = present && ctx.api.hasWriteToken() && state === 'live';
-      tokenCard.hidden = !present;
+      // The actions show only where the hub takes them at all (a write token or a catalog-admin
+      // ACL entry), to a tab holding a write credential, while the add-on can take them.
+      const configured = present && last.addon?.catalogAdmin === true;
+      const writable = configured && ctx.api.hasWriteToken() && state === 'live';
+      tokenCard.hidden = !configured;
       if (!enabled) {
         meta.textContent = '';
         return;
