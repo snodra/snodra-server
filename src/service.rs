@@ -99,6 +99,15 @@ pub fn disconnect(
     true
 }
 
+/// What ends with a session that a newer stream of the same instance replaced: its requests (nobody
+/// can answer what was forwarded to the old stream) and its catalogue add-on state (notice slots,
+/// `Register` numbers), which the replaced stream's task never cleans because it skips the
+/// disconnect sequence.
+fn end_replaced(router: &Router, ctx: &ContextId, instance_id: &str, old: u64) {
+    router.on_disconnect(ctx, instance_id, old);
+    router.catalog_addon().session_ended(instance_id, old);
+}
+
 /// Checks a later `Register` of the session `token` with the snodra-catalog add-on off the
 /// stream's read loop, after it was recorded and acknowledged: a refusal (an incompatible
 /// contract under `refuse`, a retirement the add-on reports) closes the session with its status,
@@ -855,7 +864,7 @@ async fn run_stream(
     // The replaced stream's task sees itself replaced and skips the disconnect sequence, so its
     // requests are ended here: nobody can answer requests forwarded to the old stream.
     if let Some(old) = replaced {
-        ctx.router.on_disconnect(&ctx.context, &instance_id, old);
+        end_replaced(&ctx.router, &ctx.context, &instance_id, old);
     }
     match ctx.register(token, &first, &types, &placement) {
         Some(Ok(())) => {}
@@ -1015,6 +1024,13 @@ async fn run_stream(
                     .catalog
                     .then(|| ctx.registry.registration_of(&ctx.context, &instance_id))
                     .flatten();
+                // Numbered before it is recorded: an older check still running never sees this
+                // registration in the registry while it still counts as the latest.
+                let generation = ctx.config.catalog.then(|| {
+                    ctx.router
+                        .catalog_addon()
+                        .next_generation(&ctx.context, &instance_id, token)
+                });
                 match ctx.register(token, &reg, &types, &placement) {
                     Some(Ok(())) => {
                         // The same late judgement as after the first `Register`: a reload may
@@ -1049,11 +1065,7 @@ async fn run_stream(
                         if service == crate::auth::CATALOG_SERVICE {
                             ctx.router.catalog_addon().addon_connected();
                         }
-                        if ctx.config.catalog {
-                            let generation = ctx
-                                .router
-                                .catalog_addon()
-                                .next_generation(&instance_id, token);
+                        if let Some(generation) = generation {
                             tokio::spawn(check_again(
                                 Arc::clone(&ctx.registry),
                                 Arc::clone(&ctx.sessions),

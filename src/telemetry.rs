@@ -458,7 +458,7 @@ impl Metrics {
                 .build(),
             catalog_unchecked: meter
                 .u64_counter("snodra_catalog_unchecked_registrations_total")
-                .with_description("Registrations accepted without the snodra-catalog add-on's check (absent, unreachable or slow)")
+                .with_description("Sessions that joined the unchecked queue: registrations accepted without the snodra-catalog add-on's check (lost, unreachable or slow), once per stay in the queue")
                 .build(),
             catalog_addon_calls: meter
                 .u64_counter("snodra_catalog_addon_calls_total")

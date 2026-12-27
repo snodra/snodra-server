@@ -709,8 +709,8 @@ pub struct RegistrationCheck {
     unchecked: bool,
     /// The add-on state when the registration was judged.
     state: Option<AddonState>,
-    /// The contract a refusal is about.
-    refused: Option<SubjectKey>,
+    /// The contract a refusal is about, with the documents that were refused.
+    refused: Option<ContractDoc>,
 }
 
 /// Which `Register` of a stream is judged: the first (nothing served yet), or a later one with
@@ -819,16 +819,24 @@ impl CatalogAddon {
         self.wake.notify_one();
     }
 
-    /// A session ended: its notice throttle goes with it.
+    /// A session ended or was replaced by a newer stream of its instance: its notice throttle and
+    /// its `Register` numbers go with it.
     pub fn session_ended(&self, instance: &str, token: u64) {
         let slot = (instance.to_string(), token);
         self.throttle.lock().unwrap().remove(&slot);
         self.generations.lock().unwrap().remove(&slot);
     }
 
-    /// A later `Register` of the session was recorded: its number, newer than every earlier one.
-    pub fn next_generation(&self, instance: &str, token: u64) -> u64 {
+    /// A later `Register` of the session is about to be recorded: its number, newer than every
+    /// earlier one. Taken before the registry records it, so a check of an older `Register` never
+    /// finds the newer one recorded while it still counts as the latest.
+    /// A session that is no longer current (it ended or was replaced) gets 0 and leaves nothing
+    /// behind: its checks are dropped anyway.
+    pub fn next_generation(&self, ctx: &ContextId, instance: &str, token: u64) -> u64 {
         let mut g = self.generations.lock().unwrap();
+        if self.sessions.token_of(ctx, instance) != Some(token) {
+            return 0;
+        }
         let n = g.entry((instance.to_string(), token)).or_insert(0);
         *n += 1;
         *n
@@ -1028,20 +1036,17 @@ impl CatalogAddon {
         }
         let now = SystemTime::now();
         // Retirement, from the cache, for every contract: whether it is live here or not.
-        for key in contracts
+        for doc in contracts
             .iter()
-            .map(|c| SubjectKey::Contract(resolved(&c.key)))
-            .chain(
-                events
-                    .iter()
-                    .map(|e| SubjectKey::Event(resolved_event(&e.key))),
-            )
+            .map(|c| contract_doc(c, service, instance))
+            .chain(events.iter().map(|e| event_doc(e, service, instance)))
         {
+            let key = SubjectKey::of_ref(&doc.contract);
             if let Some(info) = self.lifecycle(&key) {
                 match info.state_at(now) {
                     LifecycleState::Retired => {
                         out.refusal = Some(("retired_contract", retired_status(&key, &info)));
-                        out.refused = Some(key);
+                        out.refused = Some(doc);
                         return out;
                     }
                     LifecycleState::Deprecated => {
@@ -1147,7 +1152,7 @@ impl CatalogAddon {
                         retire_at: None,
                     };
                     out.refusal = Some(("retired_contract", retired_status(&key, &info)));
-                    out.refused = Some(key);
+                    out.refused = Some(doc);
                     return out;
                 }
                 v if v.breaks() && enforcement == Enforcement::Refuse => {
@@ -1162,7 +1167,7 @@ impl CatalogAddon {
                             4096,
                         )),
                     ));
-                    out.refused = Some(key);
+                    out.refused = Some(doc);
                     return out;
                 }
                 v if v.breaks() => {
@@ -1376,8 +1381,10 @@ impl CatalogAddon {
         check.checked.retain(|(d, _)| same(d));
         check.already_live.retain(|d| same(d));
         check.notices.retain(|(_, k, _)| current.contains_key(k));
-        if let Some(k) = &check.refused
-            && !current.contains_key(k)
+        // A refusal stands only while the session still declares the refused documents: a newer
+        // `Register` that dropped or changed the contract has its own check.
+        if let Some(d) = &check.refused
+            && !same(d)
         {
             check.refusal = None;
             check.refused = None;
@@ -1426,9 +1433,10 @@ impl CatalogAddon {
         self.sessions.token_of(&item.ctx, &item.instance) == Some(item.token)
     }
 
-    /// Queues a session's key: once per session, the dead ones pruned first, the oldest dropped
-    /// past `SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE`.
-    /// Returns whether the session was queued (false: it already was).
+    /// Queues a session's key: once per stay in the queue (a session already waiting is not
+    /// queued again), the dead ones pruned first, the oldest dropped past
+    /// `SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE`. Returns whether the session was queued (false: it
+    /// already was), which is what the unchecked metric counts.
     fn push_unchecked(&self, item: Unchecked) -> bool {
         let mut q = self.queues.lock().unwrap();
         if q.unchecked
@@ -1581,6 +1589,21 @@ impl CatalogAddon {
         self.records(&rfc3339(at), docs, verdicts, false)
     }
 
+    /// Puts `records` (a keyed record's expansion) back at the head of the queue, within
+    /// `SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE`: past it the oldest are dropped first, as on any
+    /// push.
+    fn requeue_front(&self, records: Vec<Record>) {
+        let cap = self.config.catalog_unchecked_queue;
+        let mut q = self.queues.lock().unwrap();
+        for r in records.into_iter().rev() {
+            q.records.push_front(Pending::Ready(r));
+        }
+        while q.records.len() > cap {
+            q.records.pop_front();
+            self.metrics.catalog_addon_call("record", "dropped");
+        }
+    }
+
     /// Sends the waiting records, oldest first, until one fails for a reason that may pass.
     async fn send_records(&self, router: &Arc<Router>) {
         loop {
@@ -1598,10 +1621,7 @@ impl CatalogAddon {
                     verdicts,
                 } => {
                     let records = self.keyed_records(&ctx, &instance, token, at, &keys, verdicts);
-                    let mut q = self.queues.lock().unwrap();
-                    for r in records.into_iter().rev() {
-                        q.records.push_front(Pending::Ready(r));
-                    }
+                    self.requeue_front(records);
                     continue;
                 }
             };
@@ -2239,6 +2259,151 @@ mod tests {
         );
         assert!(addon.take_slot(&ctx, "i1", t2, NoticeKind::Deprecated, &key));
         assert!(!addon.take_slot(&ctx, "i1", t1, NoticeKind::Deprecated, &key));
+    }
+
+    fn addon_with(config: Config) -> Arc<CatalogAddon> {
+        CatalogAddon::new(
+            Arc::new(Registry::new(Duration::from_secs(60))),
+            Arc::new(Sessions::new()),
+            Arc::new(config),
+            crate::telemetry::Metrics::noop(),
+        )
+    }
+
+    fn open(
+        addon: &CatalogAddon,
+        instance: &str,
+    ) -> (
+        u64,
+        tokio::sync::mpsc::Receiver<Result<ServerMessage, Status>>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let token = addon.sessions.insert(
+            &ContextId::default(),
+            instance,
+            "orders",
+            crate::session::SessionMeta::default(),
+            tx,
+            CancellationToken::new(),
+        );
+        (token, rx)
+    }
+
+    fn command(type_name: &str, payload: &str) -> RegisteredContract {
+        RegisteredContract {
+            key: ContractKey {
+                type_name: type_name.into(),
+                payload_version: 1,
+                response_version: 1,
+            },
+            kind: Kind::Command,
+            shared: false,
+            subscription: false,
+            payload_schema: Arc::from(payload),
+            response_schema: Arc::from(r#"{"type":"object"}"#),
+            schema_override: false,
+        }
+    }
+
+    fn register(addon: &CatalogAddon, instance: &str, contracts: Vec<RegisteredContract>) {
+        let types = RegisteredTypes {
+            command_types: contracts.iter().map(|c| c.key.type_name.clone()).collect(),
+            contracts,
+            ..RegisteredTypes::default()
+        };
+        addon
+            .registry
+            .register_contracts(
+                &ContextId::default(),
+                instance,
+                "orders",
+                &types,
+                crate::registry::Placement::default(),
+                true,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_stale_refusal_stands_only_for_the_documents_it_refused() {
+        let addon = addon_with(Config::default());
+        let ctx = ContextId::default();
+        let (_token, _rx) = open(&addon, "i1");
+        let refused = |payload: &str| RegistrationCheck {
+            refusal: Some(("incompatible_contract", Status::failed_precondition("no"))),
+            refused: Some(contract_doc(
+                &command("orders.Cancel", payload),
+                "orders",
+                "i1",
+            )),
+            ..RegistrationCheck::default()
+        };
+        // The session still declares the refused documents: the refusal stands.
+        register(&addon, "i1", vec![command("orders.Cancel", r#"{"a":1}"#)]);
+        let mut same = refused(r#"{"a":1}"#);
+        addon.keep_current(&ctx, "i1", &mut same);
+        assert!(same.refusal.is_some());
+        // Newer Registers dropped the contract, then declared it again with other documents
+        // under the same key: the refusal is about documents no longer declared, dropped.
+        register(&addon, "i1", vec![command("orders.Place", r#"{"p":1}"#)]);
+        register(&addon, "i1", vec![command("orders.Cancel", r#"{"a":2}"#)]);
+        let mut changed = refused(r#"{"a":1}"#);
+        addon.keep_current(&ctx, "i1", &mut changed);
+        assert!(changed.refusal.is_none() && changed.refused.is_none());
+    }
+
+    #[test]
+    fn a_replaced_or_ended_session_leaves_no_register_numbers() {
+        let addon = addon_with(Config::default());
+        let ctx = ContextId::default();
+        let (t1, _rx1) = open(&addon, "i1");
+        assert_eq!(addon.next_generation(&ctx, "i1", t1), 1);
+        assert!(addon.is_latest("i1", t1, 1));
+        // A newer stream of the instance replaces the session.
+        let (t2, _rx2) = open(&addon, "i1");
+        addon.session_ended("i1", t1);
+        assert!(addon.generations.lock().unwrap().is_empty());
+        // The replaced session numbers nothing again.
+        assert_eq!(addon.next_generation(&ctx, "i1", t1), 0);
+        assert!(addon.generations.lock().unwrap().is_empty());
+        assert_eq!(addon.next_generation(&ctx, "i1", t2), 1);
+    }
+
+    #[test]
+    fn a_keyed_record_s_expansion_keeps_the_queue_cap() {
+        let addon = addon_with(Config {
+            catalog_unchecked_queue: 3,
+            ..Config::default()
+        });
+        // Two waiting, then a keyed record (popped already) that expands to two.
+        addon.queue_records(
+            (0..2)
+                .map(|n| Record {
+                    hub_id: format!("q{n}"),
+                    at: String::new(),
+                    contracts: Vec::new(),
+                    verdicts: Vec::new(),
+                    unchecked: false,
+                })
+                .collect(),
+        );
+        let expansion: Vec<Record> = (0..2)
+            .map(|n| Record {
+                hub_id: format!("x{n}"),
+                at: String::new(),
+                contracts: Vec::new(),
+                verdicts: Vec::new(),
+                unchecked: false,
+            })
+            .collect();
+        addon.requeue_front(expansion);
+        let q = addon.queues.lock().unwrap();
+        assert_eq!(q.records.len(), 3);
+        let first = match &q.records[0] {
+            Pending::Ready(r) => r.hub_id.clone(),
+            Pending::Keys { .. } => panic!("ready records only"),
+        };
+        assert_eq!(first, "x1", "the oldest (the head) went first");
     }
 
     #[test]
