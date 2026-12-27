@@ -563,6 +563,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_catalogue_admin_command_from_a_sender_without_a_session_is_never_routed() {
+        let mut f = fixture(PERMITS);
+        f.registry
+            .register(
+                &D,
+                "e1",
+                "snodra-event-browser",
+                &["snodra.catalog.Retire".into()],
+                &[SEARCH.into(), TAIL.into()],
+            )
+            .unwrap();
+        let req = Request {
+            id: "x1".into(),
+            kind: RequestKind::Command as i32,
+            r#type: "snodra.catalog.Retire".into(),
+            payload: br#"{"actor":"forged"}"#.to_vec(),
+            ..Request::default()
+        };
+        f.router.route(&D, "no-session", req);
+        settle().await;
+        f.nothing_for_the_handler();
+        assert_eq!(f.router.in_flight(), 0);
+    }
+
+    #[tokio::test]
     async fn internal_stream_respects_credit() {
         let mut f = fixture(PERMITS);
         let mut rx = f.router.stream_internal(TAIL, b"{}".to_vec(), 2, none());

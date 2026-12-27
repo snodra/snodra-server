@@ -1296,12 +1296,20 @@ impl Router {
         }
         // A catalogue admin command carries who sent it and through which hub: the hub writes
         // both, so a caller cannot speak for someone else.
-        if crate::catalog_addon::carries_actor(&type_name)
-            && sender_service != Some(HUB_SERVICE)
-            && let Some(info) = &sender_info
-        {
-            let actor = crate::catalog_addon::actor_of(info.principal.as_deref(), &info.service);
-            match crate::catalog_addon::stamp_actor(&req.payload, &actor, &self.config.hub_id) {
+        if crate::catalog_addon::carries_actor(&type_name) && sender_service != Some(HUB_SERVICE) {
+            // Without a session there is nobody to name: refused, as an invalid request.
+            let stamped = match &sender_info {
+                Some(info) => crate::catalog_addon::stamp_actor(
+                    &req.payload,
+                    &crate::catalog_addon::actor_of(info.principal.as_deref(), &info.service),
+                    &self.config.hub_id,
+                ),
+                None => Err(
+                    "invalid request: a catalogue admin command needs a registered sender"
+                        .to_string(),
+                ),
+            };
+            match stamped {
                 Ok(payload) => req.payload = payload,
                 Err(message) => {
                     self.record_rejected_mode(

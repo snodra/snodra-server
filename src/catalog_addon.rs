@@ -658,11 +658,34 @@ struct Unchecked {
     at: SystemTime,
 }
 
+/// A `Record` waiting to be sent: ready, or (while the add-on is lost) only the contracts' keys,
+/// whose documents are read from the registry when it is sent, so the queue's memory does not
+/// depend on schema sizes. A keyed record of a session that ended meanwhile is dropped.
+#[derive(Debug, Clone)]
+enum Pending {
+    Ready(Record),
+    Keys {
+        ctx: ContextId,
+        instance: String,
+        token: u64,
+        at: SystemTime,
+        keys: Vec<SubjectKey>,
+        /// One per key, or empty.
+        verdicts: Vec<Verdict>,
+    },
+}
+
 #[derive(Default)]
 struct Queues {
-    records: VecDeque<Record>,
+    records: VecDeque<Pending>,
     unchecked: VecDeque<Unchecked>,
+    /// The sessions the first connection's catch-up has still to check, `None` before it.
+    catch_up: Option<VecDeque<Unchecked>>,
 }
+
+/// Sessions the catch-up checks in one worker pass: a slow add-on delays a pass by at most this
+/// many check timeouts.
+const CATCH_UP_PER_PASS: usize = 8;
 
 /// One session's notice slots: when each (kind, contract) was last told.
 type Slots = HashMap<(i32, SubjectKey), Instant>;
@@ -686,6 +709,8 @@ pub struct RegistrationCheck {
     unchecked: bool,
     /// The add-on state when the registration was judged.
     state: Option<AddonState>,
+    /// The contract a refusal is about.
+    refused: Option<SubjectKey>,
 }
 
 /// Which `Register` of a stream is judged: the first (nothing served yet), or a later one with
@@ -727,6 +752,9 @@ pub struct CatalogAddon {
     any_lifecycle: AtomicBool,
     last_checks: Mutex<HashMap<SubjectKey, LastCheck>>,
     queues: Mutex<Queues>,
+    /// Per session (instance, token): the number of its latest `Register`, so a check of an older
+    /// one that finishes late is ignored.
+    generations: Mutex<HashMap<(String, u64), u64>>,
     /// Notice throttle: per session (instance, token), the last notice of each (kind, contract).
     throttle: Mutex<HashMap<(String, u64), Slots>>,
     wake: Notify,
@@ -751,6 +779,7 @@ impl CatalogAddon {
             any_lifecycle: AtomicBool::new(false),
             last_checks: Mutex::new(HashMap::new()),
             queues: Mutex::new(Queues::default()),
+            generations: Mutex::new(HashMap::new()),
             throttle: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         })
@@ -792,10 +821,26 @@ impl CatalogAddon {
 
     /// A session ended: its notice throttle goes with it.
     pub fn session_ended(&self, instance: &str, token: u64) {
-        self.throttle
+        let slot = (instance.to_string(), token);
+        self.throttle.lock().unwrap().remove(&slot);
+        self.generations.lock().unwrap().remove(&slot);
+    }
+
+    /// A later `Register` of the session was recorded: its number, newer than every earlier one.
+    pub fn next_generation(&self, instance: &str, token: u64) -> u64 {
+        let mut g = self.generations.lock().unwrap();
+        let n = g.entry((instance.to_string(), token)).or_insert(0);
+        *n += 1;
+        *n
+    }
+
+    /// Whether `generation` is still the session's latest `Register`.
+    pub fn is_latest(&self, instance: &str, token: u64, generation: u64) -> bool {
+        self.generations
             .lock()
             .unwrap()
-            .remove(&(instance.to_string(), token));
+            .get(&(instance.to_string(), token))
+            .is_some_and(|n| *n == generation)
     }
 
     /// Whether any contract in the lifecycle cache is deprecated or retired: the request path
@@ -843,7 +888,18 @@ impl CatalogAddon {
 
     /// Takes the notice slot of `(kind, key)` for the session `instance`/`token` when it is free
     /// (one per [`NOTICE_INTERVAL`]).
-    fn take_slot(&self, instance: &str, token: u64, kind: NoticeKind, key: &SubjectKey) -> bool {
+    fn take_slot(
+        &self,
+        ctx: &ContextId,
+        instance: &str,
+        token: u64,
+        kind: NoticeKind,
+        key: &SubjectKey,
+    ) -> bool {
+        // A session that ended has no slots (and must not get them back).
+        if self.sessions.token_of(ctx, instance) != Some(token) {
+            return false;
+        }
         let mut throttle = self.throttle.lock().unwrap();
         let slots = throttle.entry((instance.to_string(), token)).or_default();
         allow(slots, (kind as i32, key.clone()), Instant::now())
@@ -876,7 +932,7 @@ impl CatalogAddon {
         key: &SubjectKey,
         notice: Notice,
     ) {
-        if self.take_slot(instance, token, kind, key) {
+        if self.take_slot(ctx, instance, token, kind, key) {
             self.deliver(ctx, instance, token, kind, notice);
         }
     }
@@ -892,7 +948,7 @@ impl CatalogAddon {
         let Some(info) = self.lifecycle(&key) else {
             return;
         };
-        if !self.take_slot(sender, token, NoticeKind::Deprecated, &key) {
+        if !self.take_slot(ctx, sender, token, NoticeKind::Deprecated, &key) {
             return;
         }
         let now = SystemTime::now();
@@ -985,6 +1041,7 @@ impl CatalogAddon {
                 match info.state_at(now) {
                     LifecycleState::Retired => {
                         out.refusal = Some(("retired_contract", retired_status(&key, &info)));
+                        out.refused = Some(key);
                         return out;
                     }
                     LifecycleState::Deprecated => {
@@ -1090,6 +1147,7 @@ impl CatalogAddon {
                         retire_at: None,
                     };
                     out.refusal = Some(("retired_contract", retired_status(&key, &info)));
+                    out.refused = Some(key);
                     return out;
                 }
                 v if v.breaks() && enforcement == Enforcement::Refuse => {
@@ -1104,6 +1162,7 @@ impl CatalogAddon {
                             4096,
                         )),
                     ));
+                    out.refused = Some(key);
                     return out;
                 }
                 v if v.breaks() => {
@@ -1221,13 +1280,15 @@ impl CatalogAddon {
         let at = rfc3339(now);
         let mut records = Vec::new();
         if check.unchecked {
-            self.metrics.catalog_unchecked();
-            self.push_unchecked(Unchecked {
+            let queued = self.push_unchecked(Unchecked {
                 ctx: ctx.clone(),
                 instance: instance.to_string(),
                 token,
                 at: now,
             });
+            if queued {
+                self.metrics.catalog_unchecked();
+            }
             // What the add-on did answer is recorded now; the rest when it is checked late.
             let (docs, verdicts): (Vec<_>, Vec<_>) = check
                 .checked
@@ -1245,13 +1306,35 @@ impl CatalogAddon {
                 .unzip();
             records.extend(self.records(&at, docs, verdicts, false));
         }
+        let mut pending: Vec<Pending> = Vec::new();
         if !check.already_live.is_empty() {
-            records.extend(self.records(&at, check.already_live.clone(), Vec::new(), false));
+            if self.state() == AddonState::Lost {
+                // Only the keys while the add-on is away: the documents are the registry's.
+                pending.push(Pending::Keys {
+                    ctx: ctx.clone(),
+                    instance: instance.to_string(),
+                    token,
+                    at: now,
+                    keys: check
+                        .already_live
+                        .iter()
+                        .map(|d| SubjectKey::of_ref(&d.contract))
+                        .collect(),
+                    verdicts: Vec::new(),
+                });
+            } else {
+                records.extend(self.records(&at, check.already_live.clone(), Vec::new(), false));
+            }
         }
-        self.queue_records(records);
+        pending.extend(records.into_iter().map(Pending::Ready));
+        self.queue_pending(pending);
     }
 
     fn queue_records(&self, records: Vec<Record>) {
+        self.queue_pending(records.into_iter().map(Pending::Ready).collect());
+    }
+
+    fn queue_pending(&self, records: Vec<Pending>) {
         if records.is_empty() {
             return;
         }
@@ -1265,6 +1348,40 @@ impl CatalogAddon {
         }
         drop(q);
         self.wake.notify_one();
+    }
+
+    /// Keeps of `check` only what the session `instance` still registers now, with the same
+    /// documents: a later `Register` may have dropped or changed a contract while the check ran
+    /// off the stream. A refusal about a contract it no longer declares is dropped.
+    pub fn keep_current(&self, ctx: &ContextId, instance: &str, check: &mut RegistrationCheck) {
+        let current: HashMap<SubjectKey, ContractDoc> = self
+            .registry
+            .registration_of(ctx, instance)
+            .map(|(service, contracts, events)| {
+                contracts
+                    .iter()
+                    .map(|c| contract_doc(c, &service, instance))
+                    .chain(events.iter().map(|e| event_doc(e, &service, instance)))
+                    .map(|d| (SubjectKey::of_ref(&d.contract), d))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let same = |d: &ContractDoc| {
+            current
+                .get(&SubjectKey::of_ref(&d.contract))
+                .is_some_and(|c| {
+                    c.payload_schema == d.payload_schema && c.response_schema == d.response_schema
+                })
+        };
+        check.checked.retain(|(d, _)| same(d));
+        check.already_live.retain(|d| same(d));
+        check.notices.retain(|(_, k, _)| current.contains_key(k));
+        if let Some(k) = &check.refused
+            && !current.contains_key(k)
+        {
+            check.refusal = None;
+            check.refused = None;
+        }
     }
 
     /// The pod's notices, sent once its `RegisterAck` is queued.
@@ -1311,13 +1428,14 @@ impl CatalogAddon {
 
     /// Queues a session's key: once per session, the dead ones pruned first, the oldest dropped
     /// past `SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE`.
-    fn push_unchecked(&self, item: Unchecked) {
+    /// Returns whether the session was queued (false: it already was).
+    fn push_unchecked(&self, item: Unchecked) -> bool {
         let mut q = self.queues.lock().unwrap();
         if q.unchecked
             .iter()
             .any(|u| u.instance == item.instance && u.token == item.token)
         {
-            return;
+            return false;
         }
         if q.unchecked.len() >= self.config.catalog_unchecked_queue {
             q.unchecked.retain(|u| self.session_live(u));
@@ -1328,6 +1446,7 @@ impl CatalogAddon {
             self.metrics.catalog_addon_call("check", "dropped");
         }
         q.unchecked.push_back(item);
+        true
     }
 
     /// Drops the queued sessions that ended. Runs on every worker tick, add-on or not.
@@ -1417,11 +1536,74 @@ impl CatalogAddon {
         }
     }
 
+    /// Whether the session `instance` registers a contract the add-on judges (not only the
+    /// add-on's own reserved types).
+    fn has_checkable(&self, ctx: &ContextId, instance: &str) -> bool {
+        self.registry
+            .registration_of(ctx, instance)
+            .is_some_and(|(service, contracts, events)| {
+                !events.is_empty()
+                    || contracts
+                        .iter()
+                        .any(|c| !(service == CATALOG_SERVICE && is_catalog_type(&c.key.type_name)))
+            })
+    }
+
+    /// The records of a keyed [`Pending`]: the documents the session `instance`/`token` registers
+    /// now for `keys`; none when the session ended.
+    fn keyed_records(
+        &self,
+        ctx: &ContextId,
+        instance: &str,
+        token: u64,
+        at: SystemTime,
+        keys: &[SubjectKey],
+        verdicts: Vec<Verdict>,
+    ) -> Vec<Record> {
+        if self.sessions.token_of(ctx, instance) != Some(token) {
+            return Vec::new();
+        }
+        let Some((service, contracts, events)) = self.registry.registration_of(ctx, instance)
+        else {
+            return Vec::new();
+        };
+        let docs: Vec<ContractDoc> = contracts
+            .iter()
+            .map(|c| contract_doc(c, &service, instance))
+            .chain(events.iter().map(|e| event_doc(e, &service, instance)))
+            .filter(|d| keys.contains(&SubjectKey::of_ref(&d.contract)))
+            .collect();
+        let verdicts = if verdicts.len() == docs.len() {
+            verdicts
+        } else {
+            Vec::new()
+        };
+        self.records(&rfc3339(at), docs, verdicts, false)
+    }
+
     /// Sends the waiting records, oldest first, until one fails for a reason that may pass.
     async fn send_records(&self, router: &Arc<Router>) {
         loop {
-            let Some(record) = self.queues.lock().unwrap().records.pop_front() else {
+            let Some(pending) = self.queues.lock().unwrap().records.pop_front() else {
                 return;
+            };
+            let record = match pending {
+                Pending::Ready(record) => record,
+                Pending::Keys {
+                    ctx,
+                    instance,
+                    token,
+                    at,
+                    keys,
+                    verdicts,
+                } => {
+                    let records = self.keyed_records(&ctx, &instance, token, at, &keys, verdicts);
+                    let mut q = self.queues.lock().unwrap();
+                    for r in records.into_iter().rev() {
+                        q.records.push_front(Pending::Ready(r));
+                    }
+                    continue;
+                }
             };
             let Ok(payload) = serde_json::to_vec(&record) else {
                 continue;
@@ -1437,7 +1619,11 @@ impl CatalogAddon {
                 }
                 Err(e) => {
                     self.metrics.catalog_addon_call("record", outcome(&e));
-                    self.queues.lock().unwrap().records.push_front(record);
+                    self.queues
+                        .lock()
+                        .unwrap()
+                        .records
+                        .push_front(Pending::Ready(record));
                     return;
                 }
             }
@@ -1565,27 +1751,68 @@ impl CatalogAddon {
     }
 
     /// The first time the add-on is seen, every contract live on this hub (registered while the
-    /// add-on was absent, so never queued) is checked and recorded once, session by session.
-    async fn catch_up(&self, router: &Arc<Router>) {
-        if self.caught_up.swap(true, Ordering::Relaxed) {
-            return;
+    /// add-on was absent, so never queued) is checked and recorded once, session by session, at
+    /// most [`CATCH_UP_PER_PASS`] sessions per worker pass. A session the add-on does not answer
+    /// and the ones after it go to the unchecked queue (keys only, not counted as unchecked
+    /// registrations' metric) so a slow add-on holds a pass up by at most one check timeout.
+    /// Returns false when the add-on left a check unanswered (the pass stops there).
+    async fn catch_up(&self, router: &Arc<Router>) -> bool {
+        if !self.caught_up.swap(true, Ordering::Relaxed) {
+            let sessions = self
+                .sessions
+                .all_with_tokens()
+                .into_iter()
+                .filter(|(_, instance, _)| {
+                    !instance.starts_with(crate::router::HUB_INSTANCE_PREFIX)
+                })
+                .filter(|(ctx, instance, _)| self.has_checkable(ctx, instance))
+                .map(|(ctx, instance, token)| Unchecked {
+                    ctx,
+                    instance,
+                    token,
+                    at: SystemTime::now(),
+                })
+                .collect();
+            self.queues.lock().unwrap().catch_up = Some(sessions);
         }
-        for (ctx, instance, token) in self.sessions.all_with_tokens() {
-            if instance.starts_with(crate::router::HUB_INSTANCE_PREFIX) {
+        for _ in 0..CATCH_UP_PER_PASS {
+            let next = {
+                let mut q = self.queues.lock().unwrap();
+                q.catch_up.as_mut().and_then(VecDeque::pop_front)
+            };
+            let Some(item) = next else {
+                break;
+            };
+            if !self.session_live(&item) {
                 continue;
             }
-            let item = Unchecked {
-                ctx,
-                instance,
-                token,
-                at: SystemTime::now(),
-            };
             if !self.check_session(router, &item, true).await {
-                // Unanswered: the rest goes through the ordinary queue.
-                self.push_unchecked(item);
+                // Unanswered: this one and the rest go through the ordinary queue.
+                let rest: Vec<Unchecked> = {
+                    let mut q = self.queues.lock().unwrap();
+                    q.catch_up
+                        .as_mut()
+                        .map(|c| c.drain(..).collect())
+                        .unwrap_or_default()
+                };
+                for u in std::iter::once(item).chain(rest) {
+                    self.push_unchecked(u);
+                }
+                return false;
             }
         }
+        let more = self
+            .queues
+            .lock()
+            .unwrap()
+            .catch_up
+            .as_ref()
+            .is_some_and(|c| !c.is_empty());
         self.send_records(router).await;
+        if more {
+            self.wake.notify_one();
+        }
+        true
     }
 
     /// One pass of the worker: the sweep (always), then, with the add-on live, the lifecycle
@@ -1600,7 +1827,9 @@ impl CatalogAddon {
         if refresh || connected {
             self.refresh_lifecycle(router).await;
         }
-        self.catch_up(router).await;
+        if !self.catch_up(router).await {
+            return;
+        }
         self.send_records(router).await;
         self.check_late(router).await;
     }
@@ -1980,16 +2209,36 @@ mod tests {
             type_name: "t.E".into(),
             payload_version: 1,
         });
-        assert!(addon.take_slot("i1", 1, NoticeKind::Deprecated, &key));
-        assert!(!addon.take_slot("i1", 1, NoticeKind::Deprecated, &key));
-        assert!(addon.take_slot("i1", 1, NoticeKind::Incompatible, &key));
-        assert!(
-            addon.take_slot("i1", 2, NoticeKind::Deprecated, &key),
-            "a new session"
+        let ctx = ContextId::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let t1 = addon.sessions.insert(
+            &ctx,
+            "i1",
+            "s",
+            crate::session::SessionMeta::default(),
+            tx,
+            CancellationToken::new(),
         );
-        addon.session_ended("i1", 1);
-        assert_eq!(addon.throttle.lock().unwrap().len(), 1);
-        assert!(addon.take_slot("i1", 1, NoticeKind::Deprecated, &key));
+        // A session that is not current gets no slot, and leaves none behind.
+        assert!(!addon.take_slot(&ctx, "i1", t1 + 99, NoticeKind::Deprecated, &key));
+        assert!(addon.throttle.lock().unwrap().is_empty());
+        assert!(addon.take_slot(&ctx, "i1", t1, NoticeKind::Deprecated, &key));
+        assert!(!addon.take_slot(&ctx, "i1", t1, NoticeKind::Deprecated, &key));
+        assert!(addon.take_slot(&ctx, "i1", t1, NoticeKind::Incompatible, &key));
+        addon.session_ended("i1", t1);
+        assert!(addon.throttle.lock().unwrap().is_empty());
+        // A new session of the same instance starts with free slots.
+        let (tx, _rx2) = tokio::sync::mpsc::channel(4);
+        let t2 = addon.sessions.insert(
+            &ctx,
+            "i1",
+            "s",
+            crate::session::SessionMeta::default(),
+            tx,
+            CancellationToken::new(),
+        );
+        assert!(addon.take_slot(&ctx, "i1", t2, NoticeKind::Deprecated, &key));
+        assert!(!addon.take_slot(&ctx, "i1", t1, NoticeKind::Deprecated, &key));
     }
 
     #[test]

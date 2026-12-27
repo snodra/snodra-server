@@ -114,6 +114,7 @@ async fn check_again(
     token: u64,
     types: RegisteredTypes,
     phase: Phase,
+    generation: u64,
 ) {
     let addon = Arc::clone(router.catalog_addon());
     let mut check = addon
@@ -122,22 +123,29 @@ async fn check_again(
     if sessions.token_of(&ctx, &instance_id) != Some(token) {
         return;
     }
+    // A newer `Register` overtook this one while it was checked: judge only what the session
+    // still registers (its own check judges the rest).
+    if !addon.is_latest(&instance_id, token, generation) {
+        addon.keep_current(&ctx, &instance_id, &mut check);
+    }
     if let Some((reason, status)) = check.refusal.take() {
-        router.metrics().register_refused(reason);
-        warn!(
-            service = %crate::auth::clip(&service),
-            instance = %crate::auth::clip(&instance_id),
-            reason,
-            error = %status.message(),
-            "re-register rejected; session closed"
-        );
-        if let Some(tx) = sessions
+        // One refusal per session: only the check whose disconnect closes it reports it.
+        let tx = sessions
             .weak_sender_if_current(&ctx, &instance_id, token)
-            .and_then(|w| w.upgrade())
-        {
-            let _ = tx.try_send(Err(status));
+            .and_then(|w| w.upgrade());
+        if disconnect(&registry, &sessions, &router, &ctx, &instance_id, token) {
+            router.metrics().register_refused(reason);
+            warn!(
+                service = %crate::auth::clip(&service),
+                instance = %crate::auth::clip(&instance_id),
+                reason,
+                error = %status.message(),
+                "re-register rejected; session closed"
+            );
+            if let Some(tx) = tx {
+                let _ = tx.try_send(Err(status));
+            }
         }
-        disconnect(&registry, &sessions, &router, &ctx, &instance_id, token);
         return;
     }
     addon.accepted(&ctx, &instance_id, token, &check);
@@ -1042,6 +1050,10 @@ async fn run_stream(
                             ctx.router.catalog_addon().addon_connected();
                         }
                         if ctx.config.catalog {
+                            let generation = ctx
+                                .router
+                                .catalog_addon()
+                                .next_generation(&instance_id, token);
                             tokio::spawn(check_again(
                                 Arc::clone(&ctx.registry),
                                 Arc::clone(&ctx.sessions),
@@ -1052,6 +1064,7 @@ async fn run_stream(
                                 token,
                                 types,
                                 Phase::again(previous),
+                                generation,
                             ));
                         }
                     }

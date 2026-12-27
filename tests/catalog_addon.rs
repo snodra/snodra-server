@@ -1106,3 +1106,191 @@ async fn the_addon_s_own_ordinary_contracts_are_checked() {
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0]["type"], "catalog.Ping");
 }
+
+#[tokio::test]
+async fn a_stale_re_register_check_never_closes_the_session_over_a_dropped_contract() {
+    let (addr, _http) = hub(Config {
+        catalog_check_timeout: Duration::from_secs(5),
+        ..config()
+    })
+    .await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        // The check of the first re-register (it adds CancelOrder) is slow and refuses it.
+        catalog::CHECK
+            if r["contracts"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["type"] == "orders.CancelOrder")) =>
+        {
+            Answer::Delay(
+                Duration::from_millis(800),
+                Box::new(Answer::Json(verdicts(
+                    r,
+                    "incompatible",
+                    &["payload: /z"],
+                    "refuse",
+                ))),
+            )
+        }
+        _ => defaults(t, r),
+    })
+    .await;
+    let mut pod = FakeClient::register(addr, "orders", &[PLACE], &[]).await;
+    let checks = fake.wait_for(catalog::CHECK, 1).await.len();
+    pod.send_raw_register(reregister(&pod, &[PLACE, "orders.CancelOrder"]))
+        .await;
+    pod.expect_ack().await;
+    fake.wait_for(catalog::CHECK, checks + 1).await;
+    // The second re-register no longer declares CancelOrder.
+    pod.send_raw_register(reregister(&pod, &[PLACE])).await;
+    pod.expect_ack().await;
+    // The first check's refusal arrives after it: stale, about a dropped contract.
+    assert!(
+        pod.silent_for(Duration::from_millis(1500)).await,
+        "the session stays"
+    );
+    pod.heartbeat(7).await;
+    match pod.next().await {
+        Some(Ok(ServerMessage {
+            message: Some(server_message::Message::Heartbeat(_)),
+        })) => {}
+        other => panic!("the session answers heartbeats, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn two_refusing_re_register_checks_close_the_session_once() {
+    let (addr, _http) = hub(Config {
+        catalog_check_timeout: Duration::from_secs(5),
+        ..config()
+    })
+    .await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK
+            if r["contracts"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["type"] == "orders.CancelOrder")) =>
+        {
+            Answer::Delay(
+                Duration::from_millis(400),
+                Box::new(Answer::Json(verdicts(
+                    r,
+                    "incompatible",
+                    &["payload: /z"],
+                    "refuse",
+                ))),
+            )
+        }
+        _ => defaults(t, r),
+    })
+    .await;
+    let mut pod = FakeClient::register(addr, "orders", &[PLACE], &[]).await;
+    fake.wait_for(catalog::CHECK, 1).await;
+    // Both re-registers declare the refused contract (each check refuses it).
+    pod.send_raw_register(reregister(&pod, &[PLACE, "orders.CancelOrder"]))
+        .await;
+    pod.send_raw_register(reregister(
+        &pod,
+        &[PLACE, "orders.CancelOrder", "orders.ShipOrder"],
+    ))
+    .await;
+    let mut statuses = 0;
+    loop {
+        match pod.next_within(Duration::from_secs(5)).await {
+            Some(Err(_)) => statuses += 1,
+            Some(Ok(_)) => continue,
+            None => break,
+        }
+    }
+    assert_eq!(statuses, 1, "one closing status");
+}
+
+#[tokio::test]
+async fn the_unchecked_metric_counts_each_session_once() {
+    // A lost add-on; one session registers, then re-registers more unchecked contracts: one
+    // waiting session, whatever the number of its registrations.
+    let (addr, http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    wait_for_state(http, "live").await;
+    fake.disconnect();
+    wait_for_state(http, "lost").await;
+    let mut pod = FakeClient::register(addr, "orders", &["orders.ShipOrder"], &[]).await;
+    pod.send_raw_register(reregister(
+        &pod,
+        &["orders.ShipOrder", "orders.ReturnOrder"],
+    ))
+    .await;
+    pod.expect_ack().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 1);
+}
+
+#[tokio::test]
+async fn a_slow_addon_holds_the_first_catch_up_for_one_check_only() {
+    let (addr, http) = hub(Config {
+        catalog_check_timeout: Duration::from_millis(300),
+        ..config()
+    })
+    .await;
+    let mut pods = Vec::new();
+    for t in ["a.One", "a.Two", "a.Three"] {
+        let c = FakeClient::connect(addr).await;
+        let mut reg = orders(&c.instance_id, "orders", None);
+        reg.command_types = vec![t.into()];
+        reg.contracts[0].r#type = t.into();
+        reg.event_contracts.clear();
+        c.send_raw_register(reg).await;
+        let mut c = c;
+        c.expect_ack().await;
+        pods.push(c);
+    }
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Silent,
+        _ => defaults(t, r),
+    })
+    .await;
+    // One unanswered check, then the rest are queued at once (not one timeout each).
+    let started = Instant::now();
+    for _ in 0..200 {
+        if addon_view(http).await["uncheckedRegistrations"] == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 3);
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+    // The first check was for one session alone (the late checks of the queue follow it).
+    let checks = fake.of(catalog::CHECK);
+    assert_eq!(checks[0]["contracts"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_record_queued_while_the_addon_is_lost_is_sent_with_the_documents() {
+    let (addr, http) = hub(config()).await;
+    let first = FakeCatalog::start(addr, defaults).await;
+    let mut live = register_orders(addr).await;
+    live.expect_ack().await;
+    first.wait_for(catalog::RECORD, 1).await;
+    first.disconnect();
+    wait_for_state(http, "lost").await;
+    // Same documents as the live pod: nothing to check, only a record to send later.
+    let mut second = register_orders(addr).await;
+    second.expect_ack().await;
+    let back = FakeCatalog::start(addr, defaults).await;
+    let records = back.wait_for(catalog::RECORD, 1).await;
+    let mine = records
+        .iter()
+        .find(|r| r["contracts"][0]["instance"] == second.instance_id.as_str())
+        .expect("the second pod's record");
+    assert_eq!(mine["contracts"].as_array().unwrap().len(), 2);
+    let command = mine["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "command")
+        .unwrap();
+    assert_eq!(command["payloadSchema"], json!({"p": 1}));
+}
