@@ -1736,6 +1736,65 @@ impl Registry {
         (contracts, events)
     }
 
+    /// Whether an instance other than `instance` serves the live contract `key`.
+    pub fn served_by_others(&self, key: &ContractKey, instance: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .contracts
+            .get(key)
+            .is_some_and(|c| c.instances.keys().any(|i| i != instance))
+    }
+
+    /// Whether an instance other than `instance` consumes the live event contract `key`.
+    pub fn consumed_by_others(&self, key: &EventKey, instance: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .events
+            .get(key)
+            .is_some_and(|e| e.instances.keys().any(|i| i != instance))
+    }
+
+    /// The service of `instance_id` and the contracts and event contracts it registered now, with
+    /// their documents (shared, not copied); `None` when it is not registered.
+    pub fn registration_of(
+        &self,
+        ctx: &ContextId,
+        instance_id: &str,
+    ) -> Option<(String, Vec<RegisteredContract>, Vec<RegisteredEvent>)> {
+        check_context(ctx);
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.instances.get(instance_id)?;
+        let contracts = entry
+            .contracts
+            .iter()
+            .filter_map(|key| {
+                let c = inner.contracts.get(key)?;
+                Some(RegisteredContract {
+                    key: key.clone(),
+                    kind: c.kind,
+                    shared: c.shared,
+                    subscription: c.subscription,
+                    payload_schema: Arc::clone(&c.payload_schema),
+                    response_schema: Arc::clone(&c.response_schema),
+                    schema_override: c.schema_override,
+                })
+            })
+            .collect();
+        let events = entry
+            .events
+            .iter()
+            .filter_map(|key| {
+                let e = inner.events.get(key)?;
+                Some(RegisteredEvent {
+                    key: key.clone(),
+                    payload_schema: Arc::clone(&e.payload_schema),
+                    schema_override: e.schema_override,
+                })
+            })
+            .collect();
+        Some((entry.service.clone(), contracts, events))
+    }
+
     /// The live contract with exactly this key, without the schema hashes (empty strings): one
     /// map lookup under the lock, nothing else is copied.
     pub fn contract(&self, key: &ContractKey) -> Option<Contract> {

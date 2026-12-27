@@ -29,7 +29,7 @@
 //! (unknown fields are dropped), clipped before it reaches a log line or a `Notice`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -380,6 +380,34 @@ pub struct Retire {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The actor of an admin command
+
+/// The admin commands that carry an `actor` and a `hubId`, which the hub writes.
+pub fn carries_actor(type_name: &str) -> bool {
+    matches!(type_name, SET_POLICY | DEPRECATE | UNDEPRECATE | RETIRE)
+}
+
+/// Who an admin command is from: the ACL service of the caller's token, the `azp` of its JWT
+/// or the service of its certificate (all resolve to the principal's service); with access
+/// control off, the service the sender registered as.
+pub fn actor_of(principal: Option<&crate::auth::Principal>, service: &str) -> String {
+    principal.map_or_else(|| service.to_string(), |p| p.service.clone())
+}
+
+/// `payload` (a JSON object) with `actor` and `hubId` replaced; `Err` with the message of an
+/// `INVALID_REQUEST` for anything that is not a JSON object.
+pub fn stamp_actor(payload: &[u8], actor: &str, hub_id: &str) -> Result<Vec<u8>, String> {
+    let mut value: Value = serde_json::from_slice(payload)
+        .map_err(|_| "invalid request: a catalogue admin command is a JSON object".to_string())?;
+    let Some(object) = value.as_object_mut() else {
+        return Err("invalid request: a catalogue admin command is a JSON object".to_string());
+    };
+    object.insert("actor".into(), Value::String(actor.to_string()));
+    object.insert("hubId".into(), Value::String(hub_id.to_string()));
+    serde_json::to_vec(&value).map_err(|e| format!("invalid request: {e}"))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Times
 
 /// `at` as RFC 3339 in UTC with milliseconds.
@@ -619,16 +647,15 @@ fn clip_bytes(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
-/// One registration accepted unchecked, to check and record once the add-on answers.
-#[derive(Debug, Clone)]
+/// A session with a registration accepted unchecked while the add-on was lost or slow, to check
+/// and record once the add-on answers: only its key. Its documents are read from the registry at
+/// check time, so the queue's memory does not depend on schema sizes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Unchecked {
     ctx: ContextId,
     instance: String,
     token: u64,
     at: SystemTime,
-    docs: Vec<ContractDoc>,
-    /// Accepted while the add-on was lost or slow (not absent): counted and shown on the page.
-    counted: bool,
 }
 
 #[derive(Default)]
@@ -636,6 +663,9 @@ struct Queues {
     records: VecDeque<Record>,
     unchecked: VecDeque<Unchecked>,
 }
+
+/// One session's notice slots: when each (kind, contract) was last told.
+type Slots = HashMap<(i32, SubjectKey), Instant>;
 
 /// The verdict on one contract and its reasons.
 type Checked = (Verdict, Vec<String>);
@@ -652,8 +682,31 @@ pub struct RegistrationCheck {
     already_live: Vec<ContractDoc>,
     /// Notices for the pod once its `RegisterAck` is queued.
     notices: Vec<(NoticeKind, SubjectKey, Notice)>,
+    /// The add-on did not answer for some contract (absent, lost, slow, or left out).
     unchecked: bool,
-    counted: bool,
+    /// The add-on state when the registration was judged.
+    state: Option<AddonState>,
+}
+
+/// Which `Register` of a stream is judged: the first (nothing served yet), or a later one with
+/// what the session registered before it (its contracts unchanged since are not judged again).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    First,
+    Again {
+        contracts: Vec<RegisteredContract>,
+        events: Vec<RegisteredEvent>,
+    },
+}
+
+impl Phase {
+    /// A later `Register` after `previous` (the session's registration before it, if any).
+    pub fn again(
+        previous: Option<(String, Vec<RegisteredContract>, Vec<RegisteredEvent>)>,
+    ) -> Self {
+        let (contracts, events) = previous.map(|(_, c, e)| (c, e)).unwrap_or_default();
+        Phase::Again { contracts, events }
+    }
 }
 
 pub struct CatalogAddon {
@@ -663,14 +716,19 @@ pub struct CatalogAddon {
     metrics: Arc<Metrics>,
     /// A `snodra-catalog` session was live at some point since this hub started.
     seen: AtomicBool,
+    /// The add-on connected and the worker has not yet read the lifecycle and taken in what was
+    /// registered before it was ever seen.
+    connected: AtomicBool,
+    /// The worker has taken in, once, every contract live on this hub when the add-on was first
+    /// seen (registrations accepted while it was absent are not queued).
+    caught_up: AtomicBool,
     lifecycle: RwLock<HashMap<SubjectKey, LifecycleInfo>>,
     /// Some contract in the cache is not active: the request path looks it up only then.
     any_lifecycle: AtomicBool,
     last_checks: Mutex<HashMap<SubjectKey, LastCheck>>,
     queues: Mutex<Queues>,
-    /// Registrations in the unchecked queue accepted while the add-on was lost or slow.
-    counted_unchecked: AtomicU64,
-    throttle: Mutex<HashMap<(String, u64, i32, SubjectKey), Instant>>,
+    /// Notice throttle: per session (instance, token), the last notice of each (kind, contract).
+    throttle: Mutex<HashMap<(String, u64), Slots>>,
     wake: Notify,
 }
 
@@ -687,11 +745,12 @@ impl CatalogAddon {
             config,
             metrics,
             seen: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            caught_up: AtomicBool::new(false),
             lifecycle: RwLock::new(HashMap::new()),
             any_lifecycle: AtomicBool::new(false),
             last_checks: Mutex::new(HashMap::new()),
             queues: Mutex::new(Queues::default()),
-            counted_unchecked: AtomicU64::new(0),
             throttle: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         })
@@ -712,16 +771,31 @@ impl CatalogAddon {
         }
     }
 
-    /// Registrations accepted unchecked while the add-on was lost or slow, not checked yet.
+    /// Sessions with a registration accepted unchecked while the add-on was lost or slow, not
+    /// checked yet.
     pub fn unchecked_registrations(&self) -> u64 {
-        self.counted_unchecked.load(Ordering::Relaxed)
+        self.queues.lock().unwrap().unchecked.len() as u64
+    }
+
+    /// The queued unchecked sessions (for tests and diagnostics).
+    pub fn unchecked_queue_len(&self) -> usize {
+        self.unchecked_registrations() as usize
     }
 
     /// A `snodra-catalog` session registered: the add-on is seen, and the worker reads the
     /// lifecycle and sends what waits at once.
     pub fn addon_connected(&self) {
         self.seen.store(true, Ordering::Relaxed);
+        self.connected.store(true, Ordering::Relaxed);
         self.wake.notify_one();
+    }
+
+    /// A session ended: its notice throttle goes with it.
+    pub fn session_ended(&self, instance: &str, token: u64) {
+        self.throttle
+            .lock()
+            .unwrap()
+            .remove(&(instance.to_string(), token));
     }
 
     /// Whether any contract in the lifecycle cache is deprecated or retired: the request path
@@ -767,27 +841,17 @@ impl CatalogAddon {
 
     // ---- notices ---------------------------------------------------------------------------
 
-    /// Sends `notice` to the session `instance`/`token` unless that session had a notice of the
-    /// same kind for the same contract within [`NOTICE_INTERVAL`].
-    fn send_notice(
-        &self,
-        ctx: &ContextId,
-        instance: &str,
-        token: u64,
-        kind: NoticeKind,
-        key: &SubjectKey,
-        notice: Notice,
-    ) -> bool {
-        let now = Instant::now();
-        {
-            let mut throttle = self.throttle.lock().unwrap();
-            let slot = (instance.to_string(), token, kind as i32, key.clone());
-            if !allow(&mut throttle, slot, now) {
-                return false;
-            }
-        }
+    /// Takes the notice slot of `(kind, key)` for the session `instance`/`token` when it is free
+    /// (one per [`NOTICE_INTERVAL`]).
+    fn take_slot(&self, instance: &str, token: u64, kind: NoticeKind, key: &SubjectKey) -> bool {
+        let mut throttle = self.throttle.lock().unwrap();
+        let slots = throttle.entry((instance.to_string(), token)).or_default();
+        allow(slots, (kind as i32, key.clone()), Instant::now())
+    }
+
+    fn deliver(&self, ctx: &ContextId, instance: &str, token: u64, kind: NoticeKind, n: Notice) {
         let msg = ServerMessage {
-            message: Some(server_message::Message::Notice(notice)),
+            message: Some(server_message::Message::Notice(n)),
         };
         if self
             .sessions
@@ -798,14 +862,28 @@ impl CatalogAddon {
                 NoticeKind::Deprecated => "deprecated",
                 _ => "incompatible",
             });
-            true
-        } else {
-            false
+        }
+    }
+
+    /// Sends `notice` unless the session had a notice of the same kind for the same contract
+    /// within [`NOTICE_INTERVAL`].
+    fn send_notice(
+        &self,
+        ctx: &ContextId,
+        instance: &str,
+        token: u64,
+        kind: NoticeKind,
+        key: &SubjectKey,
+        notice: Notice,
+    ) {
+        if self.take_slot(instance, token, kind, key) {
+            self.deliver(ctx, instance, token, kind, notice);
         }
     }
 
     /// A session sent a request to the command or query contract `key`: a `deprecated` notice
-    /// when the contract is deprecated (or retired: still routed), throttled per session.
+    /// when the contract is deprecated or retired (still routed), throttled per session; the
+    /// notice is built only when the slot is free.
     pub fn note_send(&self, ctx: &ContextId, sender: &str, token: u64, key: ContractKey) {
         if !self.any_lifecycle.load(Ordering::Relaxed) {
             return;
@@ -814,36 +892,73 @@ impl CatalogAddon {
         let Some(info) = self.lifecycle(&key) else {
             return;
         };
+        if !self.take_slot(sender, token, NoticeKind::Deprecated, &key) {
+            return;
+        }
+        let now = SystemTime::now();
         let notice = key.notice(
             NoticeKind::Deprecated,
-            &deprecation_text(&key, &info, SystemTime::now()),
+            &lifecycle_text(&key, &info, now),
             info.retire_at,
         );
-        self.send_notice(ctx, sender, token, NoticeKind::Deprecated, &key, notice);
+        self.deliver(ctx, sender, token, NoticeKind::Deprecated, notice);
     }
 
     // ---- registration ----------------------------------------------------------------------
 
     /// Checks a `Register` of `service`/`instance` whose contracts and events are `types`, before
-    /// it is recorded. Never waits longer than `SNODRA_SERVER_CATALOG_CHECK_TIMEOUT` for the add-on.
+    /// it is recorded (the first of a stream) or right after (a later one, off the read loop).
+    /// Never waits longer than `SNODRA_SERVER_CATALOG_CHECK_TIMEOUT` for the add-on.
+    ///
+    /// Required mode refuses only a stream's first `Register` while the add-on does not answer: a
+    /// later one (more types, or none at all for a graceful stop) is never refused for an outage,
+    /// its new contracts are accepted unchecked.
     pub async fn check_registration(
         &self,
         router: &Arc<Router>,
         service: &str,
         instance: &str,
         types: &RegisteredTypes,
+        phase: Phase,
     ) -> RegistrationCheck {
         let mut out = RegistrationCheck::default();
-        // The add-on's own registrations are never checked nor recorded.
-        if service == CATALOG_SERVICE {
-            return out;
-        }
-        // Required mode: nothing registers until the add-on is live, except the hub's add-ons
-        // (so they can connect first).
-        if self.config.catalog_addon == AddonMode::Required
+        // The add-on's own reserved types are never checked nor recorded; its other contracts are.
+        let own = service == CATALOG_SERVICE;
+        let first = matches!(phase, Phase::First);
+        // A later `Register` judges only what changed since the session's previous one.
+        let (before_contracts, before_events) = match phase {
+            Phase::First => (Vec::new(), Vec::new()),
+            Phase::Again { contracts, events } => (contracts, events),
+        };
+        let same_contract = |c: &RegisteredContract| {
+            before_contracts.iter().any(|p| {
+                p.key == resolved(&c.key)
+                    && p.payload_schema == c.payload_schema
+                    && p.response_schema == c.response_schema
+            })
+        };
+        let same_event = |e: &RegisteredEvent| {
+            before_events
+                .iter()
+                .any(|p| p.key == resolved_event(&e.key) && p.payload_schema == e.payload_schema)
+        };
+        let contracts: Vec<&RegisteredContract> = types
+            .contracts
+            .iter()
+            .filter(|c| !(own && is_catalog_type(&c.key.type_name)))
+            .filter(|c| !same_contract(c))
+            .collect();
+        let events: Vec<&RegisteredEvent> =
+            types.events.iter().filter(|e| !same_event(e)).collect();
+        let empty = contracts.is_empty() && events.is_empty();
+        let required = self.config.catalog_addon == AddonMode::Required
+            && first
+            && !own
             && service != EVENT_BROWSER_SERVICE
-            && !self.live()
-        {
+            && !empty;
+        // Required mode: nothing new registers until the add-on is live, except the hub's
+        // add-ons (so they can connect first).
+        if required && !self.live() {
             out.refusal = Some((
                 "catalog_addon_unavailable",
                 Status::unavailable(
@@ -852,13 +967,10 @@ impl CatalogAddon {
             ));
             return out;
         }
+        if empty {
+            return out;
+        }
         let now = SystemTime::now();
-        let contracts: Vec<&RegisteredContract> = types
-            .contracts
-            .iter()
-            .filter(|c| !is_catalog_type(&c.key.type_name))
-            .collect();
-        let events: Vec<&RegisteredEvent> = types.events.iter().collect();
         // Retirement, from the cache, for every contract: whether it is live here or not.
         for key in contracts
             .iter()
@@ -878,7 +990,7 @@ impl CatalogAddon {
                     LifecycleState::Deprecated => {
                         let notice = key.notice(
                             NoticeKind::Deprecated,
-                            &deprecation_text(&key, &info, now),
+                            &lifecycle_text(&key, &info, now),
                             info.retire_at,
                         );
                         out.notices.push((NoticeKind::Deprecated, key, notice));
@@ -890,9 +1002,14 @@ impl CatalogAddon {
         let (live_contracts, live_events) = self
             .registry
             .live_with_same_documents(contracts.iter().copied(), events.iter().copied());
+        // A later `Register` is judged after it was recorded: its own instance is now among the
+        // live ones, so "live with the same documents" must not count it.
+        let others_only = !first;
         let mut ask = Vec::new();
         for (c, live) in contracts.iter().zip(live_contracts) {
             let doc = contract_doc(c, service, instance);
+            let live = live
+                && (!others_only || self.registry.served_by_others(&resolved(&c.key), instance));
             if live {
                 out.already_live.push(doc);
             } else {
@@ -901,6 +1018,11 @@ impl CatalogAddon {
         }
         for (e, live) in events.iter().zip(live_events) {
             let doc = event_doc(e, service, instance);
+            let live = live
+                && (!others_only
+                    || self
+                        .registry
+                        .consumed_by_others(&resolved_event(&e.key), instance));
             if live {
                 out.already_live.push(doc);
             } else {
@@ -911,13 +1033,13 @@ impl CatalogAddon {
             return out;
         }
         let state = self.state();
+        out.state = Some(state);
         let answer = match state {
             AddonState::Live => self.check(router, &ask).await,
             _ => None,
         };
         let Some(answer) = answer else {
-            if self.config.catalog_addon == AddonMode::Required && service != EVENT_BROWSER_SERVICE
-            {
+            if required {
                 out.refusal = Some((
                     "catalog_addon_unavailable",
                     Status::unavailable(
@@ -927,8 +1049,7 @@ impl CatalogAddon {
                 return out;
             }
             out.unchecked = true;
-            out.counted = state != AddonState::Absent;
-            if out.counted {
+            if state != AddonState::Absent {
                 warn!(
                     service = %crate::auth::clip(service),
                     instance = %crate::auth::clip(instance),
@@ -949,7 +1070,8 @@ impl CatalogAddon {
         for doc in ask {
             let key = SubjectKey::of_ref(&doc.contract);
             let Some(r) = results.remove(&key) else {
-                // The add-on left this one out: accepted as unchecked would be, recorded unchecked.
+                // The add-on left this one out: unchecked, checked again later.
+                out.unchecked = true;
                 out.checked.push((doc, None));
                 continue;
             };
@@ -1029,7 +1151,7 @@ impl CatalogAddon {
                 };
                 let notice = key.notice(
                     NoticeKind::Deprecated,
-                    &deprecation_text(&key, &info, now),
+                    &lifecycle_text(&key, &info, now),
                     info.retire_at,
                 );
                 out.notices
@@ -1040,9 +1162,36 @@ impl CatalogAddon {
         out
     }
 
+    /// The refusal of a `Register` declaring a contract the lifecycle cache says is retired:
+    /// read from the cache only, never waiting for the add-on.
+    pub fn retired_in_cache(&self, service: &str, types: &RegisteredTypes) -> Option<Status> {
+        if !self.any_lifecycle.load(Ordering::Relaxed) {
+            return None;
+        }
+        let own = service == CATALOG_SERVICE;
+        let now = SystemTime::now();
+        types
+            .contracts
+            .iter()
+            .filter(|c| !(own && is_catalog_type(&c.key.type_name)))
+            .map(|c| SubjectKey::Contract(resolved(&c.key)))
+            .chain(
+                types
+                    .events
+                    .iter()
+                    .map(|e| SubjectKey::Event(resolved_event(&e.key))),
+            )
+            .find_map(|key| {
+                let info = self.lifecycle(&key)?;
+                (info.state_at(now) == LifecycleState::Retired).then(|| retired_status(&key, &info))
+            })
+    }
+
     /// Takes in a registration that [`CatalogAddon::check_registration`] let through and the
-    /// registry recorded: the last checks, the record to send (or the unchecked registration to
-    /// check later). The notices go out with [`CatalogAddon::send_notices`] once the ack is queued.
+    /// registry recorded: the last checks, the records to send, and, when the add-on was lost or
+    /// slow, the session's key to check later. While the add-on was never seen nothing is kept
+    /// (its first connection takes in every live contract once). The notices go out with
+    /// [`CatalogAddon::send_notices`] once the ack is queued.
     pub fn accepted(&self, ctx: &ContextId, instance: &str, token: u64, check: &RegistrationCheck) {
         let now = SystemTime::now();
         {
@@ -1064,52 +1213,58 @@ impl CatalogAddon {
                 last.insert(key, entry);
             }
         }
+        let absent = check.state == Some(AddonState::Absent)
+            || (check.state.is_none() && self.state() == AddonState::Absent);
+        if absent {
+            return;
+        }
         let at = rfc3339(now);
         let mut records = Vec::new();
         if check.unchecked {
-            // Lost or slow: counted and shown. Absent: kept too, so the registrations live when
-            // the add-on first connects are checked and recorded then.
-            if check.counted {
-                self.metrics.catalog_unchecked();
-                self.counted_unchecked.fetch_add(1, Ordering::Relaxed);
-            }
-            let docs = check.checked.iter().map(|(d, _)| d.clone()).collect();
+            self.metrics.catalog_unchecked();
             self.push_unchecked(Unchecked {
                 ctx: ctx.clone(),
                 instance: instance.to_string(),
                 token,
                 at: now,
-                docs,
-                counted: check.counted,
             });
+            // What the add-on did answer is recorded now; the rest when it is checked late.
+            let (docs, verdicts): (Vec<_>, Vec<_>) = check
+                .checked
+                .iter()
+                .filter_map(|(d, v)| v.as_ref().map(|(v, _)| (d.clone(), *v)))
+                .unzip();
+            if !docs.is_empty() {
+                records.extend(self.records(&at, docs, verdicts, false));
+            }
         } else if !check.checked.is_empty() {
             let (docs, verdicts): (Vec<_>, Vec<_>) = check
                 .checked
                 .iter()
-                .map(|(d, v)| (d.clone(), v.as_ref().map(|(v, _)| *v)))
+                .filter_map(|(d, v)| v.as_ref().map(|(v, _)| (d.clone(), *v)))
                 .unzip();
-            if verdicts.iter().all(Option::is_some) {
-                records.extend(self.records(&at, docs, verdicts.into_iter().flatten().collect()));
-            } else {
-                // Some were left out of the answer: they are recorded without verdicts.
-                records.extend(self.records(&at, docs, Vec::new()));
-            }
+            records.extend(self.records(&at, docs, verdicts, false));
         }
         if !check.already_live.is_empty() {
-            records.extend(self.records(&at, check.already_live.clone(), Vec::new()));
+            records.extend(self.records(&at, check.already_live.clone(), Vec::new(), false));
         }
-        if !records.is_empty() && self.state() != AddonState::Absent {
-            let mut q = self.queues.lock().unwrap();
-            for r in records {
-                if q.records.len() >= self.config.catalog_unchecked_queue {
-                    q.records.pop_front();
-                    self.metrics.catalog_addon_call("record", "dropped");
-                }
-                q.records.push_back(r);
+        self.queue_records(records);
+    }
+
+    fn queue_records(&self, records: Vec<Record>) {
+        if records.is_empty() {
+            return;
+        }
+        let mut q = self.queues.lock().unwrap();
+        for r in records {
+            if q.records.len() >= self.config.catalog_unchecked_queue {
+                q.records.pop_front();
+                self.metrics.catalog_addon_call("record", "dropped");
             }
-            drop(q);
-            self.wake.notify_one();
+            q.records.push_back(r);
         }
+        drop(q);
+        self.wake.notify_one();
     }
 
     /// The pod's notices, sent once its `RegisterAck` is queued.
@@ -1126,7 +1281,13 @@ impl CatalogAddon {
     }
 
     /// `docs` as `Record`s of at most [`MAX_CONTRACTS`] contracts.
-    fn records(&self, at: &str, docs: Vec<ContractDoc>, verdicts: Vec<Verdict>) -> Vec<Record> {
+    fn records(
+        &self,
+        at: &str,
+        docs: Vec<ContractDoc>,
+        verdicts: Vec<Verdict>,
+        unchecked: bool,
+    ) -> Vec<Record> {
         let with_verdicts = verdicts.len() == docs.len();
         let mut verdicts = verdicts.into_iter();
         docs.chunks(MAX_CONTRACTS)
@@ -1139,22 +1300,43 @@ impl CatalogAddon {
                 } else {
                     Vec::new()
                 },
-                unchecked: false,
+                unchecked,
             })
             .collect()
     }
 
+    fn session_live(&self, item: &Unchecked) -> bool {
+        self.sessions.token_of(&item.ctx, &item.instance) == Some(item.token)
+    }
+
+    /// Queues a session's key: once per session, the dead ones pruned first, the oldest dropped
+    /// past `SNODRA_SERVER_CATALOG_UNCHECKED_QUEUE`.
     fn push_unchecked(&self, item: Unchecked) {
         let mut q = self.queues.lock().unwrap();
-        if q.unchecked.len() >= self.config.catalog_unchecked_queue
-            && let Some(dropped) = q.unchecked.pop_front()
+        if q.unchecked
+            .iter()
+            .any(|u| u.instance == item.instance && u.token == item.token)
         {
-            if dropped.counted {
-                self.counted_unchecked.fetch_sub(1, Ordering::Relaxed);
-            }
+            return;
+        }
+        if q.unchecked.len() >= self.config.catalog_unchecked_queue {
+            q.unchecked.retain(|u| self.session_live(u));
+        }
+        if q.unchecked.len() >= self.config.catalog_unchecked_queue
+            && q.unchecked.pop_front().is_some()
+        {
             self.metrics.catalog_addon_call("check", "dropped");
         }
         q.unchecked.push_back(item);
+    }
+
+    /// Drops the queued sessions that ended. Runs on every worker tick, add-on or not.
+    pub fn sweep(&self) {
+        self.queues
+            .lock()
+            .unwrap()
+            .unchecked
+            .retain(|u| self.session_live(u));
     }
 
     // ---- calls -----------------------------------------------------------------------------
@@ -1262,124 +1444,183 @@ impl CatalogAddon {
         }
     }
 
-    /// Checks and records the registrations accepted unchecked whose session is still live.
-    async fn check_late(&self, router: &Arc<Router>) {
-        loop {
-            let Some(item) = self.queues.lock().unwrap().unchecked.pop_front() else {
-                return;
-            };
-            let still_live = self.sessions.token_of(&item.ctx, &item.instance) == Some(item.token);
-            if !still_live {
-                if item.counted {
-                    self.counted_unchecked.fetch_sub(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-            let Some(answer) = self.check(router, &item.docs).await else {
-                self.queues.lock().unwrap().unchecked.push_front(item);
-                return;
-            };
-            if item.counted {
-                self.counted_unchecked.fetch_sub(1, Ordering::Relaxed);
-            }
-            let mut results: HashMap<SubjectKey, CheckResult> = answer
-                .results
-                .into_iter()
-                .map(|r| (SubjectKey::of_ref(&r.contract), r))
-                .collect();
-            let now = SystemTime::now();
-            let mut verdicts = Vec::with_capacity(item.docs.len());
-            for doc in &item.docs {
-                let key = SubjectKey::of_ref(&doc.contract);
-                let Some(r) = results.remove(&key) else {
-                    continue;
-                };
-                let reasons: Vec<String> = r
-                    .reasons
+    /// Checks and records the contracts of the session `item` now (read from the registry),
+    /// sending its pod an `INCOMPATIBLE` notice for a breaking one; false when the add-on did not
+    /// answer.
+    async fn check_session(
+        &self,
+        router: &Arc<Router>,
+        item: &Unchecked,
+        only_unjudged: bool,
+    ) -> bool {
+        let Some((service, contracts, events)) =
+            self.registry.registration_of(&item.ctx, &item.instance)
+        else {
+            return true;
+        };
+        let own = service == CATALOG_SERVICE;
+        let docs: Vec<ContractDoc> = contracts
+            .iter()
+            .filter(|c| !(own && is_catalog_type(&c.key.type_name)))
+            .map(|c| contract_doc(c, &service, &item.instance))
+            .chain(
+                events
                     .iter()
-                    .take(MAX_REASONS)
-                    .map(|s| clip_bytes(s, MAX_TEXT))
-                    .collect();
-                self.last_checks.lock().unwrap().insert(
-                    key.clone(),
-                    LastCheck {
-                        verdict: Some(r.verdict),
-                        reasons: reasons.clone(),
-                        checked_at: Some(now),
-                    },
-                );
-                if r.verdict.breaks() {
-                    warn!(
-                        instance = %crate::auth::clip(&item.instance),
-                        contract = %key,
-                        verdict = r.verdict.as_str(),
-                        reasons = %reason_text(&reasons),
-                        "a registration accepted unchecked turned out incompatible; it keeps serving"
-                    );
-                    let notice = key.notice(
-                        NoticeKind::Incompatible,
-                        &format!(
-                            "{key} is {} (policy {}): {}",
-                            r.verdict.as_str(),
-                            clip_bytes(&r.policy, MAX_TEXT),
-                            reason_text(&reasons)
-                        ),
-                        None,
-                    );
-                    self.send_notice(
-                        &item.ctx,
-                        &item.instance,
-                        item.token,
-                        NoticeKind::Incompatible,
-                        &key,
-                        notice,
-                    );
-                }
-                verdicts.push(r.verdict);
-            }
-            let verdicts = if verdicts.len() == item.docs.len() {
-                verdicts
-            } else {
-                Vec::new()
+                    .map(|e| event_doc(e, &service, &item.instance)),
+            )
+            .filter(|d| {
+                !only_unjudged
+                    || self
+                        .last_check(&SubjectKey::of_ref(&d.contract))
+                        .is_none_or(|c| c.verdict.is_none())
+            })
+            .collect();
+        if docs.is_empty() {
+            return true;
+        }
+        let Some(answer) = self.check(router, &docs).await else {
+            return false;
+        };
+        let mut results: HashMap<SubjectKey, CheckResult> = answer
+            .results
+            .into_iter()
+            .map(|r| (SubjectKey::of_ref(&r.contract), r))
+            .collect();
+        let now = SystemTime::now();
+        let mut verdicts = Vec::with_capacity(docs.len());
+        for doc in &docs {
+            let key = SubjectKey::of_ref(&doc.contract);
+            let Some(r) = results.remove(&key) else {
+                continue;
             };
-            let records = self.records(&rfc3339(item.at), item.docs, verdicts);
-            {
-                let mut q = self.queues.lock().unwrap();
-                q.records.extend(records);
+            let reasons: Vec<String> = r
+                .reasons
+                .iter()
+                .take(MAX_REASONS)
+                .map(|s| clip_bytes(s, MAX_TEXT))
+                .collect();
+            self.last_checks.lock().unwrap().insert(
+                key.clone(),
+                LastCheck {
+                    verdict: Some(r.verdict),
+                    reasons: reasons.clone(),
+                    checked_at: Some(now),
+                },
+            );
+            if r.verdict.breaks() {
+                warn!(
+                    instance = %crate::auth::clip(&item.instance),
+                    contract = %key,
+                    verdict = r.verdict.as_str(),
+                    reasons = %reason_text(&reasons),
+                    "a registration accepted unchecked turned out incompatible; it keeps serving"
+                );
+                let notice = key.notice(
+                    NoticeKind::Incompatible,
+                    &format!(
+                        "{key} is {} (policy {}): {}",
+                        r.verdict.as_str(),
+                        clip_bytes(&r.policy, MAX_TEXT),
+                        reason_text(&reasons)
+                    ),
+                    None,
+                );
+                self.send_notice(
+                    &item.ctx,
+                    &item.instance,
+                    item.token,
+                    NoticeKind::Incompatible,
+                    &key,
+                    notice,
+                );
             }
+            verdicts.push(r.verdict);
+        }
+        let complete = verdicts.len() == docs.len();
+        let records = self.records(
+            &rfc3339(item.at),
+            docs,
+            if complete { verdicts } else { Vec::new() },
+            !complete,
+        );
+        self.queue_records(records);
+        true
+    }
+
+    /// Checks and records the queued sessions that are still live.
+    async fn check_late(&self, router: &Arc<Router>) {
+        // The entry stays queued (and counted) until its check is answered.
+        loop {
+            let Some(item) = self.queues.lock().unwrap().unchecked.front().cloned() else {
+                return;
+            };
+            let answered =
+                !self.session_live(&item) || self.check_session(router, &item, false).await;
+            if !answered {
+                return;
+            }
+            self.queues.lock().unwrap().unchecked.retain(|u| *u != item);
             self.send_records(router).await;
         }
     }
 
-    /// One pass of the worker: the lifecycle when due, then the records, then the late checks.
+    /// The first time the add-on is seen, every contract live on this hub (registered while the
+    /// add-on was absent, so never queued) is checked and recorded once, session by session.
+    async fn catch_up(&self, router: &Arc<Router>) {
+        if self.caught_up.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        for (ctx, instance, token) in self.sessions.all_with_tokens() {
+            if instance.starts_with(crate::router::HUB_INSTANCE_PREFIX) {
+                continue;
+            }
+            let item = Unchecked {
+                ctx,
+                instance,
+                token,
+                at: SystemTime::now(),
+            };
+            if !self.check_session(router, &item, true).await {
+                // Unanswered: the rest goes through the ordinary queue.
+                self.push_unchecked(item);
+            }
+        }
+        self.send_records(router).await;
+    }
+
+    /// One pass of the worker: the sweep (always), then, with the add-on live, the lifecycle
+    /// when due, the catch-up, the records and the late checks.
     async fn work(&self, router: &Arc<Router>, refresh: bool) {
+        self.sweep();
         if !self.live() {
             return;
         }
         self.seen.store(true, Ordering::Relaxed);
-        if refresh {
+        let connected = self.connected.swap(false, Ordering::Relaxed);
+        if refresh || connected {
             self.refresh_lifecycle(router).await;
         }
+        self.catch_up(router).await;
         self.send_records(router).await;
         self.check_late(router).await;
     }
 }
 
 /// Runs the add-on's background work until `stopping`: the lifecycle refresh every
-/// `SNODRA_SERVER_CATALOG_REFRESH` (and at once when the add-on connects), the records and the
-/// late checks.
+/// `SNODRA_SERVER_CATALOG_REFRESH` (and at once when the add-on connects), the records, the late
+/// checks and the queue sweep.
 pub async fn run(router: Arc<Router>, stopping: CancellationToken) {
     let addon = Arc::clone(router.catalog_addon());
     let every = addon.config.catalog_refresh;
     let mut next_refresh = tokio::time::Instant::now();
     loop {
-        let woken = tokio::select! {
+        tokio::select! {
             _ = stopping.cancelled() => return,
-            _ = addon.wake.notified() => true,
-            _ = tokio::time::sleep_until(next_refresh) => false,
-        };
+            _ = addon.wake.notified() => {}
+            _ = tokio::time::sleep_until(next_refresh) => {}
+        }
         let now = tokio::time::Instant::now();
-        let refresh = woken || now >= next_refresh;
+        let refresh = now >= next_refresh;
         if refresh {
             next_refresh = now + every;
         }
@@ -1415,13 +1656,21 @@ fn reason_text(reasons: &[String]) -> String {
     }
 }
 
-fn deprecation_text(key: &SubjectKey, info: &LifecycleInfo, now: SystemTime) -> String {
-    let mut text = format!("{key} is deprecated");
+/// What a notice says about a contract's lifecycle: deprecated (with the retirement date to
+/// come), or retired once retired or past its date.
+fn lifecycle_text(key: &SubjectKey, info: &LifecycleInfo, now: SystemTime) -> String {
+    let retired = info.state_at(now) == LifecycleState::Retired;
+    let mut text = format!(
+        "{key} is {}",
+        if retired { "retired" } else { "deprecated" }
+    );
     if let Some(m) = info.message.as_deref().filter(|m| !m.is_empty()) {
         text.push_str(": ");
         text.push_str(m);
     }
-    if let Some(at) = info.retire_at
+    if retired {
+        text.push_str(" (still routed; new registrations are refused)");
+    } else if let Some(at) = info.retire_at
         && at > now
     {
         text.push_str(&format!(" (retires at {})", rfc3339(at)));
@@ -1694,6 +1943,53 @@ mod tests {
             )),
             "refused"
         );
+    }
+
+    #[test]
+    fn the_hub_writes_the_actor_and_hub_of_an_admin_command() {
+        let stamped = stamp_actor(
+            br#"{"type":"t.A","policy":"FULL","actor":"someone-else","hubId":"forged"}"#,
+            "admin-service",
+            "hub-1",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&stamped).unwrap();
+        assert_eq!(
+            v,
+            json!({"type": "t.A", "policy": "FULL", "actor": "admin-service", "hubId": "hub-1"})
+        );
+        for bad in [&b"[1]"[..], b"\"x\"", b"not json", b""] {
+            assert!(stamp_actor(bad, "a", "h").is_err(), "{bad:?}");
+        }
+        assert!(carries_actor(RETIRE) && carries_actor(SET_POLICY));
+        assert!(!carries_actor(AUDIT) && !carries_actor(CHECK) && !carries_actor(RECORD));
+        let p = crate::auth::Principal::jwt("ops", SystemTime::now());
+        assert_eq!(actor_of(Some(&p), "registered-as"), "ops");
+        assert_eq!(actor_of(None, "registered-as"), "registered-as");
+    }
+
+    #[test]
+    fn a_session_s_notice_slots_go_with_it() {
+        let addon = CatalogAddon::new(
+            Arc::new(Registry::new(Duration::from_secs(60))),
+            Arc::new(Sessions::new()),
+            Arc::new(Config::default()),
+            crate::telemetry::Metrics::noop(),
+        );
+        let key = SubjectKey::Event(EventKey {
+            type_name: "t.E".into(),
+            payload_version: 1,
+        });
+        assert!(addon.take_slot("i1", 1, NoticeKind::Deprecated, &key));
+        assert!(!addon.take_slot("i1", 1, NoticeKind::Deprecated, &key));
+        assert!(addon.take_slot("i1", 1, NoticeKind::Incompatible, &key));
+        assert!(
+            addon.take_slot("i1", 2, NoticeKind::Deprecated, &key),
+            "a new session"
+        );
+        addon.session_ended("i1", 1);
+        assert_eq!(addon.throttle.lock().unwrap().len(), 1);
+        assert!(addon.take_slot("i1", 1, NoticeKind::Deprecated, &key));
     }
 
     #[test]

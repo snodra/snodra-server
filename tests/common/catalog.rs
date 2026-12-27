@@ -34,6 +34,8 @@ pub enum Answer {
     Refuse(&'static str, String),
     /// No answer at all.
     Silent,
+    /// This answer, after a delay (the fake keeps reading meanwhile).
+    Delay(Duration, Box<Answer>),
 }
 
 /// One request the fake was asked.
@@ -123,7 +125,11 @@ impl FakeCatalog {
                             })),
                         })
                         .await;
-                    let result = match answer(&r.r#type, &request) {
+                    let (delay, answer) = match answer(&r.r#type, &request) {
+                        Answer::Delay(d, a) => (Some(d), *a),
+                        a => (None, a),
+                    };
+                    let result = match answer {
                         Answer::Json(v) => reply::Result::Payload(v.to_string().into_bytes()),
                         Answer::Refuse(code, message) => reply::Result::Error(Error {
                             request_id: r.id.clone(),
@@ -131,16 +137,26 @@ impl FakeCatalog {
                             message,
                             details: json!({ "code": code }).to_string().into_bytes(),
                         }),
-                        Answer::Silent => continue,
+                        Answer::Silent | Answer::Delay(..) => continue,
                     };
-                    let _ = tx
-                        .send(ClientMessage {
-                            message: Some(client_message::Message::Reply(Reply {
-                                request_id: r.id,
-                                result: Some(result),
-                            })),
-                        })
-                        .await;
+                    let reply = ClientMessage {
+                        message: Some(client_message::Message::Reply(Reply {
+                            request_id: r.id,
+                            result: Some(result),
+                        })),
+                    };
+                    match delay {
+                        Some(d) => {
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(d).await;
+                                let _ = tx.send(reply).await;
+                            });
+                        }
+                        None => {
+                            let _ = tx.send(reply).await;
+                        }
+                    }
                 }
             })
         };

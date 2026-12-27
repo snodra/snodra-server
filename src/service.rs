@@ -29,7 +29,7 @@ use crate::auth::{
     RefreshGate,
 };
 use crate::catalog::{CatalogError, ContractKey, EventKey, canonical_json};
-use crate::catalog_addon::RegistrationCheck;
+use crate::catalog_addon::{Phase, RegistrationCheck};
 use crate::config::Config;
 use crate::context::ContextId;
 use crate::mtls::PeerCertificate;
@@ -93,9 +93,55 @@ pub fn disconnect(
         return false;
     };
     router.on_disconnect(ctx, instance_id, token);
+    router.catalog_addon().session_ended(instance_id, token);
     router.refresh_gauges();
     info!(instance = %instance_id, service = %service, "disconnect");
     true
+}
+
+/// Checks a later `Register` of the session `token` with the snodra-catalog add-on off the
+/// stream's read loop, after it was recorded and acknowledged: a refusal (an incompatible
+/// contract under `refuse`, a retirement the add-on reports) closes the session with its status,
+/// as a refused `Register` does; otherwise the records and the notices follow as usual.
+#[allow(clippy::too_many_arguments)] // the parts of a stream a spawned task needs
+async fn check_again(
+    registry: Arc<Registry>,
+    sessions: Arc<Sessions>,
+    router: Arc<Router>,
+    ctx: ContextId,
+    service: String,
+    instance_id: String,
+    token: u64,
+    types: RegisteredTypes,
+    phase: Phase,
+) {
+    let addon = Arc::clone(router.catalog_addon());
+    let mut check = addon
+        .check_registration(&router, &service, &instance_id, &types, phase)
+        .await;
+    if sessions.token_of(&ctx, &instance_id) != Some(token) {
+        return;
+    }
+    if let Some((reason, status)) = check.refusal.take() {
+        router.metrics().register_refused(reason);
+        warn!(
+            service = %crate::auth::clip(&service),
+            instance = %crate::auth::clip(&instance_id),
+            reason,
+            error = %status.message(),
+            "re-register rejected; session closed"
+        );
+        if let Some(tx) = sessions
+            .weak_sender_if_current(&ctx, &instance_id, token)
+            .and_then(|w| w.upgrade())
+        {
+            let _ = tx.try_send(Err(status));
+        }
+        disconnect(&registry, &sessions, &router, &ctx, &instance_id, token);
+        return;
+    }
+    addon.accepted(&ctx, &instance_id, token, &check);
+    addon.send_notices(&ctx, &instance_id, token, check);
 }
 
 /// Re-judges every session against the current ACL after a reload. In `enforce`, a
@@ -542,7 +588,13 @@ impl StreamCtx {
         let mut check = self
             .router
             .catalog_addon()
-            .check_registration(&self.router, &reg.service_name, &reg.instance_id, types)
+            .check_registration(
+                &self.router,
+                &reg.service_name,
+                &reg.instance_id,
+                types,
+                Phase::First,
+            )
             .await;
         match check.refusal.take() {
             Some((reason, status)) => {
@@ -934,20 +986,27 @@ async fn run_stream(
                         Disposition::Allowed,
                     );
                 }
-                let check = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    check = ctx.catalog_check(&reg, &types) => check,
-                };
-                let check = match check {
-                    Ok(check) => check,
-                    Err(status) => {
-                        if let Some(tx) = out.upgrade() {
-                            let _ = tx.try_send(Err(status));
-                        }
-                        break;
+                // A retirement the cache knows refuses at once; the add-on's own check runs off
+                // this loop once the registration is acknowledged, so a slow add-on never holds
+                // the session's heartbeats and replies.
+                if ctx.config.catalog
+                    && let Some(status) = ctx
+                        .router
+                        .catalog_addon()
+                        .retired_in_cache(&service, &types)
+                {
+                    ctx.router.metrics().register_refused("retired_contract");
+                    warn!(service = %crate::auth::clip(&service), instance = %crate::auth::clip(&instance_id), error = %status.message(), "register rejected");
+                    if let Some(tx) = out.upgrade() {
+                        let _ = tx.try_send(Err(status));
                     }
-                };
+                    break;
+                }
+                let previous = ctx
+                    .config
+                    .catalog
+                    .then(|| ctx.registry.registration_of(&ctx.context, &instance_id))
+                    .flatten();
                 match ctx.register(token, &reg, &types, &placement) {
                     Some(Ok(())) => {
                         // The same late judgement as after the first `Register`: a reload may
@@ -979,11 +1038,21 @@ async fn run_stream(
                         {
                             debug!(instance = %instance_id, "outbound buffer full, re-register ack dropped");
                         }
-                        let addon = ctx.router.catalog_addon();
-                        addon.accepted(&ctx.context, &instance_id, token, &check);
-                        addon.send_notices(&ctx.context, &instance_id, token, check);
                         if service == crate::auth::CATALOG_SERVICE {
-                            addon.addon_connected();
+                            ctx.router.catalog_addon().addon_connected();
+                        }
+                        if ctx.config.catalog {
+                            tokio::spawn(check_again(
+                                Arc::clone(&ctx.registry),
+                                Arc::clone(&ctx.sessions),
+                                Arc::clone(&ctx.router),
+                                ctx.context.clone(),
+                                service.clone(),
+                                instance_id.clone(),
+                                token,
+                                types,
+                                Phase::again(previous),
+                            ));
                         }
                     }
                     Some(Err(status)) => {

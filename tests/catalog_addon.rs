@@ -825,3 +825,284 @@ async fn required_mode_lets_the_addons_register_first() {
     let fake = FakeCatalog::start(addr, defaults).await;
     assert!(fake.of(catalog::CHECK).is_empty());
 }
+
+/// A `Register` of `orders` (same instance) with `commands`, each with a contract: a re-register.
+fn reregister(c: &FakeClient, commands: &[&str]) -> Register {
+    c.register_message("orders", commands, &[])
+}
+
+#[tokio::test]
+async fn admin_commands_carry_the_actor_the_hub_writes() {
+    let (addr, _http) = hub(config()).await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    let mut admin = FakeClient::register(addr, "platform-admin", &[], &[]).await;
+    let forged = json!({"type": "orders.PlaceOrder", "policy": "NONE",
+        "actor": "someone-else", "hubId": "another-hub"});
+    admin
+        .tx
+        .send(request(
+            "p1",
+            RequestKind::Command,
+            catalog::SET_POLICY,
+            forged,
+        ))
+        .await
+        .unwrap();
+    match next(&mut admin).await.unwrap().message {
+        Some(server_message::Message::Reply(r)) => assert_eq!(r.request_id, "p1"),
+        other => panic!("expected the add-on's answer, got {other:?}"),
+    }
+    let seen = fake.of(catalog::SET_POLICY);
+    assert_eq!(seen[0]["actor"], "platform-admin");
+    assert_ne!(seen[0]["hubId"], "another-hub");
+    assert!(seen[0]["hubId"].as_str().is_some_and(|h| !h.is_empty()));
+    assert_eq!(seen[0]["policy"], "NONE");
+    // A payload that is not a JSON object is refused before the add-on sees it.
+    admin
+        .tx
+        .send(request(
+            "p2",
+            RequestKind::Command,
+            catalog::RETIRE,
+            json!([1]),
+        ))
+        .await
+        .unwrap();
+    let e = admin.expect_error().await;
+    assert_eq!(e.code, ErrorCode::InvalidRequest as i32);
+    assert!(fake.of(catalog::RETIRE).is_empty());
+}
+
+#[tokio::test]
+async fn required_mode_keeps_sessions_whose_re_registers_come_while_the_addon_is_lost() {
+    let (addr, http) = hub(Config {
+        catalog_addon: snodra_server::config::AddonMode::Required,
+        ..config()
+    })
+    .await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    let mut pod = FakeClient::register(addr, "orders", &[PLACE], &[]).await;
+    fake.disconnect();
+    wait_for_state(http, "lost").await;
+    // A re-register adding a contract: accepted unchecked, the session stays.
+    pod.send_raw_register(reregister(&pod, &[PLACE, "orders.CancelOrder"]))
+        .await;
+    pod.expect_ack().await;
+    // The graceful drain (no types): its ack, and the session stays.
+    pod.send_raw_register(reregister(&pod, &[])).await;
+    pod.expect_ack().await;
+    assert!(
+        pod.silent_for(Duration::from_millis(300)).await,
+        "still open"
+    );
+    pod.heartbeat(1).await;
+    match pod.next().await {
+        Some(Ok(ServerMessage {
+            message: Some(server_message::Message::Heartbeat(_)),
+        })) => {}
+        other => panic!("the session answers heartbeats, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_re_register_is_acknowledged_before_a_slow_addon_answers() {
+    let (addr, _http) = hub(Config {
+        catalog_check_timeout: Duration::from_secs(5),
+        ..config()
+    })
+    .await;
+    let fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK => Answer::Delay(
+            Duration::from_secs(1),
+            Box::new(Answer::Json(verdicts(
+                r,
+                "incompatible",
+                &["payload: /x"],
+                "warn",
+            ))),
+        ),
+        _ => defaults(t, r),
+    })
+    .await;
+    let mut pod = FakeClient::register(addr, "orders", &[PLACE], &[]).await;
+    let checks = fake.wait_for(catalog::CHECK, 1).await.len();
+    let _ = expect_notice(&mut pod).await;
+    let started = Instant::now();
+    pod.send_raw_register(reregister(&pod, &[PLACE, "orders.CancelOrder"]))
+        .await;
+    pod.expect_ack().await;
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "acked at once: {:?}",
+        started.elapsed()
+    );
+    // Only the new contract is asked about, and its notice follows the slow answer.
+    let asked = fake.wait_for(catalog::CHECK, checks + 1).await;
+    let contracts = asked[checks]["contracts"].as_array().unwrap().clone();
+    assert_eq!(contracts.len(), 1, "{contracts:?}");
+    assert_eq!(contracts[0]["type"], "orders.CancelOrder");
+    let n = expect_notice(&mut pod).await;
+    assert_eq!(n.r#type, "orders.CancelOrder");
+}
+
+#[tokio::test]
+async fn a_re_register_the_addon_refuses_closes_the_session_afterwards() {
+    let (addr, _http) = hub(config()).await;
+    let _fake = FakeCatalog::start(addr, |t, r| match t {
+        catalog::CHECK
+            if r["contracts"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["type"] == "orders.CancelOrder")) =>
+        {
+            Answer::Json(verdicts(r, "incompatible", &["payload: /y"], "refuse"))
+        }
+        _ => defaults(t, r),
+    })
+    .await;
+    let mut pod = FakeClient::register(addr, "orders", &[PLACE], &[]).await;
+    pod.send_raw_register(reregister(&pod, &[PLACE, "orders.CancelOrder"]))
+        .await;
+    pod.expect_ack().await;
+    let status = pod.expect_closed().await;
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(
+        status.message().contains("orders.CancelOrder"),
+        "{}",
+        status.message()
+    );
+}
+
+#[tokio::test]
+async fn the_first_connection_records_what_registered_while_the_addon_was_absent() {
+    let (addr, _http) = hub(config()).await;
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    let fake = FakeCatalog::start(addr, defaults).await;
+    let records = fake.wait_for(catalog::RECORD, 1).await;
+    assert_eq!(
+        records[0]["contracts"][0]["instance"],
+        pod.instance_id.as_str()
+    );
+    assert_eq!(fake.of(catalog::CHECK).len(), 1);
+    assert_eq!(records[0]["verdicts"], json!(["new", "new"]));
+}
+
+#[tokio::test]
+async fn a_contract_the_addon_leaves_out_is_recorded_unchecked_and_checked_again() {
+    let (addr, _http) = hub(config()).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fake = {
+        let calls = Arc::clone(&calls);
+        FakeCatalog::start(addr, move |t, r| match t {
+            // The first answer leaves the event out.
+            catalog::CHECK if calls.fetch_add(1, Ordering::SeqCst) == 0 => {
+                let mut a = verdicts(r, "new", &[], "warn");
+                let only: Vec<Value> = a["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|x| x["contract"]["kind"] != "event")
+                    .cloned()
+                    .collect();
+                a["results"] = json!(only);
+                Answer::Json(a)
+            }
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    let checks = fake.wait_for(catalog::CHECK, 2).await;
+    assert_eq!(checks[1]["contracts"].as_array().unwrap().len(), 2);
+    let records = fake.wait_for(catalog::RECORD, 2).await;
+    assert_eq!(records[0]["contracts"].as_array().unwrap().len(), 1);
+    assert_eq!(records[1]["verdicts"], json!(["new", "new"]));
+}
+
+#[tokio::test]
+async fn an_absent_hub_keeps_nothing_and_a_lost_hub_drops_ended_sessions() {
+    // Absent: nothing is queued, whatever registers.
+    let (addr, http) = hub(config()).await;
+    let mut pods = Vec::new();
+    for _ in 0..3 {
+        let mut p = register_orders(addr).await;
+        p.expect_ack().await;
+        pods.push(p);
+    }
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 0);
+
+    // Lost: one entry per session, gone with the session (the worker's sweep).
+    let fake = FakeCatalog::start(addr, defaults).await;
+    fake.wait_for(catalog::RECORD, 1).await;
+    fake.disconnect();
+    wait_for_state(http, "lost").await;
+    let mut lost = Vec::new();
+    for t in ["orders.ShipOrder", "orders.ReturnOrder"] {
+        let c = FakeClient::connect(addr).await;
+        let mut reg = orders(&c.instance_id, "orders", None);
+        reg.command_types = vec![t.into()];
+        reg.contracts[0].r#type = t.into();
+        reg.event_contracts.clear();
+        c.send_raw_register(reg).await;
+        let mut c = c;
+        c.expect_ack().await;
+        lost.push(c);
+    }
+    assert_eq!(addon_view(http).await["uncheckedRegistrations"], 2);
+    drop(lost.pop());
+    for _ in 0..300 {
+        if addon_view(http).await["uncheckedRegistrations"] == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the ended session was never swept: {}",
+        addon_view(http).await
+    );
+}
+
+#[tokio::test]
+async fn a_retired_contract_still_routed_is_told_as_retired() {
+    let (addr, _http) = hub(config()).await;
+    let retired = Arc::new(AtomicBool::new(false));
+    let fake = {
+        let retired = Arc::clone(&retired);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::LIFECYCLE if retired.load(Ordering::SeqCst) => {
+                Answer::Json(lifecycle(json!([place_entry("retired", "use v2", None)])))
+            }
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let mut handler = register_orders(addr).await;
+    handler.expect_ack().await;
+    let reads = fake.wait_for(catalog::LIFECYCLE, 1).await.len();
+    retired.store(true, Ordering::SeqCst);
+    wait_for_lifecycle(&fake, reads + 1).await;
+    let mut sender = FakeClient::register(addr, "billing", &[], &[]).await;
+    sender
+        .tx
+        .send(request("r1", RequestKind::Command, PLACE, json!({})))
+        .await
+        .unwrap();
+    let n = expect_notice(&mut sender).await;
+    assert_eq!(n.kind, NoticeKind::Deprecated as i32);
+    assert!(n.message.contains("is retired"), "{}", n.message);
+    assert!(!n.message.contains("deprecated"), "{}", n.message);
+}
+
+#[tokio::test]
+async fn the_addon_s_own_ordinary_contracts_are_checked() {
+    let (addr, _http) = hub(config()).await;
+    let mut types: Vec<&str> = catalog::COMMANDS.to_vec();
+    types.push("catalog.Ping");
+    let client = FakeClient::register(addr, catalog::SERVICE, &types, &catalog::QUERIES).await;
+    let fake = FakeCatalog::run(client, defaults);
+    let checks = fake.wait_for(catalog::CHECK, 1).await;
+    let asked = checks[0]["contracts"].as_array().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["type"], "catalog.Ping");
+}

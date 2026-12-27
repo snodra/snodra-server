@@ -1156,7 +1156,7 @@ impl Router {
 
     /// Called for every Request a sender wrote. Never returns an error to the caller: every
     /// failure becomes a `ServerMessage::Error` sent to `sender`.
-    pub fn route(self: &Arc<Self>, ctx: &ContextId, sender: &str, req: Request) {
+    pub fn route(self: &Arc<Self>, ctx: &ContextId, sender: &str, mut req: Request) {
         let id = req.id.clone();
         let type_name = req.r#type.clone();
         let req_kind = match req.kind() {
@@ -1293,6 +1293,43 @@ impl Router {
                 ),
             );
             return;
+        }
+        // A catalogue admin command carries who sent it and through which hub: the hub writes
+        // both, so a caller cannot speak for someone else.
+        if crate::catalog_addon::carries_actor(&type_name)
+            && sender_service != Some(HUB_SERVICE)
+            && let Some(info) = &sender_info
+        {
+            let actor = crate::catalog_addon::actor_of(info.principal.as_deref(), &info.service);
+            match crate::catalog_addon::stamp_actor(&req.payload, &actor, &self.config.hub_id) {
+                Ok(payload) => req.payload = payload,
+                Err(message) => {
+                    self.record_rejected_mode(
+                        ctx,
+                        sender_service,
+                        req_kind,
+                        &type_name,
+                        Outcome::InvalidRequest,
+                        mode_label(req.mode),
+                    );
+                    record_outcome(&span, Outcome::InvalidRequest);
+                    log_outcome(
+                        &id,
+                        &type_name,
+                        Some(req_kind),
+                        sender,
+                        None,
+                        Outcome::InvalidRequest,
+                        false,
+                    );
+                    self.send_to(
+                        ctx,
+                        sender,
+                        error_message(&id, ErrorCode::InvalidRequest, message),
+                    );
+                    return;
+                }
+            }
         }
         // Without the catalogue the version headers mean nothing: they are not even validated.
         let versions = match self.versions_of(&req.headers) {
