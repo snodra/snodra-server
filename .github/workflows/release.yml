@@ -3,6 +3,12 @@ name: release
 # CI calls this after it pushes a release tag (ci.yml, job `release`): a tag pushed with
 # GITHUB_TOKEN starts no workflow by itself. Run it by hand only to publish an existing tag again;
 # nobody pushes tags.
+#
+# The macOS binaries are optional: GitHub's macOS runners are often unavailable, so a macOS leg that
+# fails, times out or never gets a runner fails nothing else, and `archives` warns that it is
+# missing. Run by hand, the workflow builds only the targets the release does not have yet: run it
+# again with the tag once macOS runners are free to attach the macOS archives (the image is pushed
+# again, the same tags).
 on:
   workflow_call:
     inputs:
@@ -45,6 +51,9 @@ jobs:
     outputs:
       version: ${{ steps.tag.outputs.version }}
       latest: ${{ steps.tag.outputs.latest }}
+      matrix: ${{ steps.targets.outputs.matrix }}
+      required: ${{ steps.targets.outputs.required }}
+      optional: ${{ steps.targets.outputs.optional }}
     steps:
       - name: the tag is vN.N.N
         run: |
@@ -68,6 +77,40 @@ jobs:
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "latest=$([ "$TAG" = "$highest" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "$TAG; highest release tag: $highest"
+
+      # The only list of targets. `runs`: the runner can execute it. `optional`: it may be missing.
+      # Run by hand, the targets the release already has are not built again.
+      - name: the targets
+        id: targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          matrix='[
+            {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-latest", "runs": true},
+            {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "runs": false},
+            {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "runs": true},
+            {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-latest", "runs": false},
+            {"target": "x86_64-apple-darwin", "os": "macos-latest", "runs": false, "optional": true},
+            {"target": "aarch64-apple-darwin", "os": "macos-latest", "runs": true, "optional": true},
+            {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "runs": true}
+          ]'
+          attached=""
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' 2>/dev/null); then
+            for target in $(jq -r '.[].target' <<<"$matrix"); do
+              n=0
+              while IFS= read -r name; do
+                [[ $name == "snodra-server-$TAG-$target."* ]] && n=$((n + 1))
+              done <<<"$assets"
+              [ "$n" -eq 1 ] && attached="$attached $target"
+            done
+          fi
+          echo "already attached:${attached:- none}"
+          {
+            echo "matrix=$(jq -c --arg a "$attached" '($a | split(" ")) as $s | map(select(.target as $t | $s | index($t) | not))' <<<"$matrix")"
+            echo "required=$(jq -r 'map(select(.optional != true) | .target) | join(" ")' <<<"$matrix")"
+            echo "optional=$(jq -r 'map(select(.optional == true) | .target) | join(" ")' <<<"$matrix")"
+          } >> "$GITHUB_OUTPUT"
 
   image:
     needs: check
@@ -113,7 +156,7 @@ jobs:
           LATEST: ${{ needs.check.outputs.latest }}
         run: |
           NOTES="Container image: \`$IMAGE:${TAG#v}\`
-          Binaries: one archive per target below (Linux musl and gnu on amd64/arm64, macOS amd64/arm64, Windows amd64)."
+          Binaries: one archive per target below, attached as each one builds (macOS when a macOS runner is free)."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
               --title "${GITHUB_REPOSITORY#*/} $TAG" --notes "$NOTES"
@@ -125,33 +168,19 @@ jobs:
 
   # The same binary, without Docker: static musl builds for Linux, native builds for macOS and
   # Windows. protoc comes from the build dependency, so no runner needs a system package.
-  # Each binary is built first (dry run), checked where the runner can execute it, then uploaded.
+  # Each binary is built first (dry run), checked where the runner can execute it, then uploaded
+  # (--clobber). An optional (macOS) leg gets a bounded wait and fails nothing else.
   binaries:
     needs: [check, prepare]
+    if: needs.check.outputs.matrix != '[]'
     permissions:
       contents: write
+    timeout-minutes: ${{ matrix.optional && 45 || 360 }}
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            runs: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            runs: true
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            runs: true
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            runs: true
+        include: ${{ fromJSON(needs.check.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -192,3 +221,54 @@ jobs:
           include: LICENSE,README.md
           locked: true
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Exactly one archive per required target on the release, the optional ones that built, and notes
+  # that list the platforms actually attached. A missing optional (macOS) target only warns.
+  archives:
+    needs: [check, prepare, binaries]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: every required archive is attached
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUIRED: ${{ needs.check.outputs.required }}
+          OPTIONAL: ${{ needs.check.outputs.optional }}
+        run: |
+          [ -n "$REQUIRED" ] || { echo "::error::no required target list"; exit 1; }
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          echo "$assets"
+          present=""
+          missing=""
+          failed=false
+          for target in $REQUIRED $OPTIONAL; do
+            [[ $target =~ ^[a-z0-9_-]+$ ]] || { echo "::error::not a target name"; exit 1; }
+            n=0
+            while IFS= read -r name; do
+              [[ $name == "snodra-server-$TAG-$target."* ]] && n=$((n + 1))
+            done <<<"$assets"
+            if [ "$n" -eq 1 ]; then
+              present="$present $target"
+            elif [ "$n" -eq 0 ] && [[ " $OPTIONAL " == *" $target "* ]]; then
+              missing="$missing $target"
+            else
+              echo "::error::$n archives for $target, not 1"
+              failed=true
+            fi
+          done
+          platforms=""
+          for os in linux:Linux apple-darwin:macOS windows:Windows; do
+            [[ $present == *"${os%%:*}"* ]] && platforms="$platforms, ${os#*:}"
+          done
+          platforms=${platforms#, }
+          later=""
+          if [ -n "$missing" ]; then
+            echo "::warning::optional targets missing:$missing. Run the release workflow by hand with $TAG once macOS runners are free to attach them."
+            later=" The macOS archives follow: they are attached once a macOS runner is free."
+          fi
+          NOTES="Container image: \`$IMAGE:${TAG#v}\`
+          Binaries: one archive per target below (${platforms:-none yet}).$later"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
+          [ "$failed" = false ]
