@@ -1770,17 +1770,39 @@ impl Authorizer {
         acl.entries().iter().any(|e| e.control) || acl.services().iter().any(|e| e.control)
     }
 
+    /// True when some ACL entry grants `catalog-admin` (the dashboard's catalogue actions), like
+    /// [`Authorizer::controls_configured`].
+    pub fn catalog_admin_configured(&self) -> bool {
+        if self.mode == AuthMode::Off {
+            return false;
+        }
+        let acl = self.acl();
+        acl.entries().iter().any(|e| e.catalog_admin)
+            || acl.services().iter().any(|e| e.catalog_admin)
+    }
+
+    /// What the bearer credential `presented` may do with the catalogue actions of the HTTP API:
+    /// [`Authorizer::control_right`] judged on the `catalog-admin` right instead of `control`.
+    pub fn catalog_admin_right(&self, presented: &str) -> ControlRight {
+        self.right_of(presented, |r| r.catalog_admin)
+    }
+
     /// What the bearer credential `presented` may do with the processor controls: a static token
     /// or, with JWT credentials configured, a JWT, resolved as `Register` resolves it (a rotated
     /// key must have been fetched first, see [`Authorizer::prepare_bearer`]). The token lookup
     /// compares every entry in constant time.
     pub fn control_right(&self, presented: &str) -> ControlRight {
+        self.right_of(presented, |r| r.control)
+    }
+
+    /// Whether `presented` resolves to an ACL entry whose rights pass `granted`.
+    fn right_of(&self, presented: &str, granted: impl Fn(&Rights<'_>) -> bool) -> ControlRight {
         if self.mode == AuthMode::Off || presented.is_empty() {
             return ControlRight::Unknown;
         }
         let acl = self.acl();
         if let Some(entry) = acl.lookup(&digest_of(presented)) {
-            return if entry.control {
+            return if granted(&entry.rights()) {
                 ControlRight::Granted(entry.service.clone())
             } else {
                 ControlRight::Denied(entry.service.clone())
@@ -1796,7 +1818,7 @@ impl Authorizer {
             return ControlRight::Unknown;
         };
         match acl.rights(&AclKey::Service(verified.azp.clone())) {
-            Some(rights) if rights.control => ControlRight::Granted(verified.azp),
+            Some(rights) if granted(&rights) => ControlRight::Granted(verified.azp),
             Some(_) => ControlRight::Denied(verified.azp),
             None => ControlRight::Unknown,
         }

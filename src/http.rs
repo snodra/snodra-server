@@ -6,7 +6,9 @@
 //! `Authorization: Bearer <token>` (the dashboard token, or the write token, which reads too);
 //! the page and its assets stay public, because the page is what asks for the token. The mutating control calls need the write token or an ACL credential whose
 //! entry has `control = true`, whatever the dashboard token; with neither configured they answer
-//! 403 `controls are disabled`.
+//! 403 `controls are disabled`. The catalogue actions (`/api/v1/catalog/policies/…`,
+//! `/api/v1/catalog/lifecycle/…`) are admitted the same way on the `catalog-admin` right and
+//! forwarded to the snodra-catalog add-on.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -21,7 +23,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 use tokio_stream::StreamExt;
@@ -29,6 +31,7 @@ use tokio_stream::wrappers::WatchStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{self, Authorizer, ControlRight, Secret};
+use crate::catalog_addon::{self, AdminError};
 use crate::catalog_api::{CatalogView, ConflictView};
 use crate::config::Config;
 use crate::context::ContextId;
@@ -150,6 +153,8 @@ pub fn app(state: HttpState) -> axum::Router {
             .route("/api/v1/types", get(api_types))
             .route("/api/v1/graph", get(api_graph))
             .route("/api/v1/catalog", get(api_catalog))
+            .route("/api/v1/catalog/history", get(api_catalog_history))
+            .route("/api/v1/catalog/audit", get(api_catalog_audit))
             .route("/api/v1/catalog/{type_name}", get(api_catalog_type))
             .route("/api/v1/settings", get(api_settings))
             .route("/api/v1/version", get(api_version))
@@ -190,6 +195,14 @@ pub fn app(state: HttpState) -> axum::Router {
             .route(
                 &format!("{PROCESSOR}/dead-letters/{{letter}}"),
                 delete(api_discard),
+            )
+            .route(
+                "/api/v1/catalog/policies/{type_name}",
+                put(api_catalog_policy),
+            )
+            .route(
+                "/api/v1/catalog/lifecycle/{action}",
+                post(api_catalog_lifecycle),
             );
         let api = api
             .merge(controls)
@@ -783,6 +796,345 @@ async fn api_events_tail(
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     call.tag(&mut response);
     response
+}
+
+// ---------------------------------------------------------------------------------------------
+// Catalogue administration (the snodra-catalog add-on)
+
+/// The answer when the add-on cannot be asked.
+const NOT_CONNECTED: &str = "snodra-catalog is not connected";
+
+fn catalog_off() -> Response {
+    error_json(
+        StatusCode::NOT_FOUND,
+        "the catalogue is off on this hub (SNODRA_SERVER_CATALOG=off)",
+    )
+}
+
+fn admin_error(e: AdminError) -> Response {
+    match e {
+        AdminError::NotConnected => error_json(StatusCode::SERVICE_UNAVAILABLE, NOT_CONNECTED),
+        AdminError::Refused(message) => error_json(StatusCode::BAD_REQUEST, &message),
+        AdminError::Unavailable => error_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "snodra-catalog did not answer",
+        ),
+    }
+}
+
+/// JSON the add-on answered, passed through as it is (already bounded by the add-on's pages).
+fn raw_json(bytes: Vec<u8>) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    #[serde(rename = "type")]
+    type_name: Option<String>,
+    limit: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    #[serde(rename = "type")]
+    type_name: Option<String>,
+    limit: Option<String>,
+    before: Option<String>,
+}
+
+/// A page size from 1 to [`crate::catalog_addon::MAX_PAGE`]; `Err` with the 400 otherwise.
+fn page_limit(limit: Option<&str>) -> Result<Option<u32>, Box<Response>> {
+    match limit.map(str::parse::<u32>) {
+        None => Ok(None),
+        Some(Ok(n)) if (1..=crate::catalog_addon::MAX_PAGE).contains(&n) => Ok(Some(n)),
+        Some(_) => Err(Box::new(error_json(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "limit must be a number from 1 to {}",
+                crate::catalog_addon::MAX_PAGE
+            ),
+        ))),
+    }
+}
+
+/// An empty filter reads as none.
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.filter(|s| !s.is_empty())
+}
+
+/// The recorded versions of every contract (or one type's), newest first, a page at a time: the
+/// add-on's `History`.
+async fn api_catalog_history(
+    State(s): State<HttpState>,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    if !s.config.catalog {
+        return catalog_off();
+    }
+    let limit = match page_limit(q.limit.as_deref()) {
+        Ok(l) => l,
+        Err(r) => return *r,
+    };
+    let request = catalog_addon::History {
+        type_name: non_empty(q.type_name),
+        limit,
+        after: non_empty(q.after),
+    };
+    let payload = serde_json::to_vec(&request).unwrap_or_default();
+    match s
+        .router
+        .catalog_addon()
+        .admin_query(&s.router, catalog_addon::HISTORY, "history", payload)
+        .await
+    {
+        Ok(bytes) => raw_json(bytes),
+        Err(e) => admin_error(e),
+    }
+}
+
+/// The catalogue's audit, newest first, a page at a time: the add-on's `Audit`. Any dashboard
+/// reader sees it (the dashboard is an operator tool behind its token); over gRPC it needs
+/// `catalog-admin`.
+async fn api_catalog_audit(State(s): State<HttpState>, Query(q): Query<AuditQuery>) -> Response {
+    if !s.config.catalog {
+        return catalog_off();
+    }
+    let limit = match page_limit(q.limit.as_deref()) {
+        Ok(l) => l,
+        Err(r) => return *r,
+    };
+    let before = match q
+        .before
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .map(str::parse::<i64>)
+    {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(_)) => {
+            return error_json(StatusCode::BAD_REQUEST, "before must be an audit entry id");
+        }
+    };
+    let request = catalog_addon::Audit {
+        type_name: non_empty(q.type_name),
+        limit,
+        before,
+    };
+    let payload = serde_json::to_vec(&request).unwrap_or_default();
+    match s
+        .router
+        .catalog_addon()
+        .admin_query(&s.router, catalog_addon::AUDIT, "audit", payload)
+        .await
+    {
+        Ok(bytes) => raw_json(bytes),
+        Err(e) => admin_error(e),
+    }
+}
+
+/// Judges the write credential of a catalogue action as [`admit_control`] judges a processor
+/// control, on the `catalog-admin` right, and reads its body. `Ok` carries the actor the add-on
+/// records: `write-token` or the service of the ACL entry.
+async fn admit_catalog_admin(
+    s: &HttpState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(String, Bytes), Box<Response>> {
+    let write = s.config.dashboard_write_token.as_ref();
+    if write.is_none() && !s.auth.catalog_admin_configured() {
+        return Err(Box::new(error_json(
+            StatusCode::FORBIDDEN,
+            "catalogue actions are disabled",
+        )));
+    }
+    let presented = presented(headers);
+    let actor = if write.is_some_and(|w| w.matches(presented)) {
+        "write-token".to_string()
+    } else {
+        let Some(token) = presented else {
+            return Err(Box::new(unauthorized()));
+        };
+        s.auth.prepare_bearer(Some(token)).await;
+        match s.auth.catalog_admin_right(token) {
+            ControlRight::Granted(service) => service,
+            ControlRight::Denied(_) => {
+                return Err(Box::new(error_json(
+                    StatusCode::FORBIDDEN,
+                    "this credential may not administer the catalogue (its ACL entry has no catalog-admin = true)",
+                )));
+            }
+            ControlRight::Unknown => {
+                let read = s.config.dashboard_token.as_ref();
+                if read.is_some_and(|r| r.matches(Some(token))) {
+                    return Err(Box::new(error_json(
+                        StatusCode::FORBIDDEN,
+                        "the dashboard token is read-only; catalogue actions need SNODRA_SERVER_DASHBOARD_WRITE_TOKEN or an ACL credential with catalog-admin = true",
+                    )));
+                }
+                return Err(Box::new(unauthorized()));
+            }
+        }
+    };
+    match axum::body::to_bytes(body, MAX_CONTROL_BODY).await {
+        Ok(bytes) => Ok((actor, bytes)),
+        Err(_) => Err(Box::new(error_json(
+            StatusCode::BAD_REQUEST,
+            &format!("the body is larger than {MAX_CONTROL_BODY} bytes, or unreadable"),
+        ))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PolicyBody {
+    policy: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeprecateBody {
+    contract: catalog_addon::ContractRef,
+    message: String,
+    #[serde(default)]
+    retire_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ContractBody {
+    contract: catalog_addon::ContractRef,
+}
+
+fn bad_body(e: serde_json::Error) -> Response {
+    error_json(
+        StatusCode::BAD_REQUEST,
+        &crate::auth::clip(&format!("invalid body: {e}")),
+    )
+}
+
+/// Runs an admitted catalogue action to the end even when the caller hangs up, and logs it.
+async fn forward_admin(
+    s: HttpState,
+    type_name: &'static str,
+    payload: Vec<u8>,
+    actor: String,
+) -> Response {
+    detached(async move {
+        let result = s
+            .router
+            .catalog_addon()
+            .admin_command(&s.router, type_name, &payload, &actor)
+            .await;
+        tracing::info!(
+            actor = %crate::auth::clip(&actor),
+            action = type_name,
+            outcome = match &result {
+                Ok(()) => "ok",
+                Err(AdminError::Refused(_)) => "refused",
+                Err(_) => "unavailable",
+            },
+            "catalogue action"
+        );
+        match result {
+            Ok(()) => answer_json(StatusCode::OK, &serde_json::json!({"ok": true})),
+            Err(e) => admin_error(e),
+        }
+    })
+    .await
+}
+
+/// `PUT /api/v1/catalog/policies/{type}` `{policy}`: the type's compatibility policy.
+async fn api_catalog_policy(
+    State(s): State<HttpState>,
+    Path(type_name): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !s.config.catalog {
+        return catalog_off();
+    }
+    let (actor, body) = match admit_catalog_admin(&s, &headers, body).await {
+        Ok(admitted) => admitted,
+        Err(refused) => return *refused,
+    };
+    let policy = match serde_json::from_slice::<PolicyBody>(&body) {
+        Ok(b) => b.policy,
+        Err(e) => return bad_body(e),
+    };
+    let payload = serde_json::to_vec(&catalog_addon::SetPolicy {
+        type_name,
+        policy,
+        actor: None,
+        hub_id: None,
+    })
+    .unwrap_or_default();
+    forward_admin(s, catalog_addon::SET_POLICY, payload, actor).await
+}
+
+/// `POST /api/v1/catalog/lifecycle/{deprecate|undeprecate|retire}`.
+async fn api_catalog_lifecycle(
+    State(s): State<HttpState>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !s.config.catalog {
+        return catalog_off();
+    }
+    if !matches!(action.as_str(), "deprecate" | "undeprecate" | "retire") {
+        return error_json(StatusCode::NOT_FOUND, "no such catalogue action");
+    }
+    let (actor, body) = match admit_catalog_admin(&s, &headers, body).await {
+        Ok(admitted) => admitted,
+        Err(refused) => return *refused,
+    };
+    let (type_name, payload) = match action.as_str() {
+        "deprecate" => match serde_json::from_slice::<DeprecateBody>(&body) {
+            Ok(b) => (
+                catalog_addon::DEPRECATE,
+                serde_json::to_vec(&catalog_addon::Deprecate {
+                    contract: b.contract,
+                    message: b.message,
+                    retire_at: b.retire_at,
+                    actor: None,
+                    hub_id: None,
+                }),
+            ),
+            Err(e) => return bad_body(e),
+        },
+        "undeprecate" => match serde_json::from_slice::<ContractBody>(&body) {
+            Ok(b) => (
+                catalog_addon::UNDEPRECATE,
+                serde_json::to_vec(&catalog_addon::Undeprecate {
+                    contract: b.contract,
+                    actor: None,
+                    hub_id: None,
+                }),
+            ),
+            Err(e) => return bad_body(e),
+        },
+        _ => match serde_json::from_slice::<ContractBody>(&body) {
+            Ok(b) => (
+                catalog_addon::RETIRE,
+                serde_json::to_vec(&catalog_addon::Retire {
+                    contract: b.contract,
+                    actor: None,
+                    hub_id: None,
+                }),
+            ),
+            Err(e) => return bad_body(e),
+        },
+    };
+    forward_admin(s, type_name, payload.unwrap_or_default(), actor).await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1703,7 +2055,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": true, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0}})
+            serde_json::json!({"enabled": true, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0, "policies": []}})
         );
 
         register_catalogue(&s);
@@ -2048,7 +2400,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json,
-            serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0}})
+            serde_json::json!({"enabled": false, "entries": [], "events": [], "conflicts": [], "addon": {"state": "absent", "uncheckedRegistrations": 0, "policies": []}})
         );
         let (status, json) = get_json(&app, "/api/v1/catalog/orders.PlaceOrder").await;
         assert_eq!(status, StatusCode::NOT_FOUND);

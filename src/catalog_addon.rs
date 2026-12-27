@@ -80,6 +80,12 @@ const MAX_TEXT: usize = 512;
 const MAX_REASONS: usize = 32;
 /// Throttle entries kept before the stale ones are swept.
 const THROTTLE_SWEEP_AT: usize = 10_000;
+/// Per-type policies the hub keeps from one lifecycle reading.
+const MAX_POLICIES: usize = 10_000;
+/// The largest page of `History` or `Audit` the add-on serves.
+pub const MAX_PAGE: u32 = 500;
+/// How long the dashboard waits for the add-on's answer to an admin action or a read.
+pub const ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------------------------
 // Wire messages (the add-on's `messages.rs`, mirrored: JSON payloads in camelCase, times in
@@ -615,6 +621,17 @@ impl LastCheck {
     }
 }
 
+/// Why an action or a read the dashboard forwards to the add-on has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminError {
+    /// No add-on session (absent or lost).
+    NotConnected,
+    /// The add-on refused it (`INVALID_REQUEST`): its message.
+    Refused(String),
+    /// The add-on did not answer in time or reported itself unavailable.
+    Unavailable,
+}
+
 /// How a call to the add-on ended, for the `outcome` label.
 fn outcome(e: &RouteError) -> &'static str {
     match e.code {
@@ -751,6 +768,10 @@ pub struct CatalogAddon {
     /// Some contract in the cache is not active: the request path looks it up only then.
     any_lifecycle: AtomicBool,
     last_checks: Mutex<HashMap<SubjectKey, LastCheck>>,
+    /// The policies set per type, from the last lifecycle reading.
+    policies: RwLock<HashMap<String, String>>,
+    /// The lifecycle the watchers were last told, as it read then: a refresh compares with it.
+    published: Mutex<HashMap<SubjectKey, (LifecycleState, LifecycleInfo)>>,
     queues: Mutex<Queues>,
     /// Per session (instance, token): the number of its latest `Register`, so a check of an older
     /// one that finishes late is ignored.
@@ -778,6 +799,8 @@ impl CatalogAddon {
             lifecycle: RwLock::new(HashMap::new()),
             any_lifecycle: AtomicBool::new(false),
             last_checks: Mutex::new(HashMap::new()),
+            policies: RwLock::new(HashMap::new()),
+            published: Mutex::new(HashMap::new()),
             queues: Mutex::new(Queues::default()),
             generations: Mutex::new(HashMap::new()),
             throttle: Mutex::new(HashMap::new()),
@@ -870,8 +893,110 @@ impl CatalogAddon {
         self.last_checks.lock().unwrap().get(key).cloned()
     }
 
-    /// Replaces the lifecycle cache with `answer` (entries that are active are dropped).
+    /// Tells the catalogue's watchers that `keys` changed (lifecycle or last check): a `CHANGED`
+    /// for each one live on this hub, sent under the registry lock.
+    fn publish(&self, keys: impl IntoIterator<Item = SubjectKey>) {
+        let (mut contracts, mut events) = (Vec::new(), Vec::new());
+        for key in keys {
+            match key {
+                SubjectKey::Contract(k) => contracts.push(k),
+                SubjectKey::Event(k) => events.push(k),
+            }
+        }
+        if !contracts.is_empty() || !events.is_empty() {
+            self.registry.publish_changed(&contracts, &events);
+        }
+    }
+
+    /// Records `check` as the last check of `key`; true when it differs from the one kept.
+    fn set_last_check(&self, key: SubjectKey, check: LastCheck) -> Option<SubjectKey> {
+        let mut last = self.last_checks.lock().unwrap();
+        if last.get(&key) == Some(&check) {
+            return None;
+        }
+        last.insert(key.clone(), check);
+        Some(key)
+    }
+
+    /// The lifecycle of every cached contract as watchers see it at `now` (a deprecation past its
+    /// date reads as retired), to tell what changed between two readings.
+    fn effective(&self, now: SystemTime) -> HashMap<SubjectKey, (LifecycleState, LifecycleInfo)> {
+        self.lifecycle
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(k, i)| (k.clone(), (i.state_at(now), i.clone())))
+            .collect()
+    }
+
+    /// Replaces the lifecycle cache with `answer` (entries that are active are dropped) and tells
+    /// the watchers about every live contract whose lifecycle changed, a retirement date that
+    /// passed since the last reading included.
     pub fn set_lifecycle(&self, answer: &LifecycleAnswer) {
+        // Held throughout, so two readings (the worker's and an admin action's) never interleave
+        // and each change is told once. Lock order: this one, then the registry's.
+        let mut published = self.published.lock().unwrap();
+        let now = SystemTime::now();
+        self.replace_lifecycle(answer);
+        *self.policies.write().unwrap() = answer
+            .policies
+            .iter()
+            .take(MAX_POLICIES)
+            .map(|p| {
+                (
+                    clip_bytes(&p.type_name, MAX_TEXT),
+                    clip_bytes(&p.policy, MAX_TEXT),
+                )
+            })
+            .collect();
+        self.publish_lifecycle(&mut published, now);
+    }
+
+    /// Tells the watchers about every contract whose lifecycle as read at `now` differs from what
+    /// they were last told (`published`, updated).
+    fn publish_lifecycle(
+        &self,
+        published: &mut HashMap<SubjectKey, (LifecycleState, LifecycleInfo)>,
+        now: SystemTime,
+    ) {
+        let after = self.effective(now);
+        let changed: Vec<SubjectKey> = published
+            .keys()
+            .chain(after.keys())
+            .filter(|k| published.get(*k) != after.get(*k))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        *published = after;
+        self.publish(changed);
+    }
+
+    /// A retirement date that passed since the watchers were last told is told now, even while
+    /// the add-on is away (no reading then brings it). Runs on every worker tick.
+    pub fn publish_due(&self) {
+        if !self.any_lifecycle.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut published = self.published.lock().unwrap();
+        self.publish_lifecycle(&mut published, SystemTime::now());
+    }
+
+    /// The compatibility policies set per type, from the last lifecycle reading (a type without
+    /// one follows the add-on's `SNODRA_CATALOG_DEFAULT_POLICY`), sorted by type.
+    pub fn policies(&self) -> Vec<(String, String)> {
+        let mut list: Vec<(String, String)> = self
+            .policies
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(t, p)| (t.clone(), p.clone()))
+            .collect();
+        list.sort();
+        list
+    }
+
+    fn replace_lifecycle(&self, answer: &LifecycleAnswer) {
         let entries: HashMap<SubjectKey, LifecycleInfo> = answer
             .entries
             .iter()
@@ -1259,7 +1384,7 @@ impl CatalogAddon {
     pub fn accepted(&self, ctx: &ContextId, instance: &str, token: u64, check: &RegistrationCheck) {
         let now = SystemTime::now();
         {
-            let mut last = self.last_checks.lock().unwrap();
+            let mut changed = Vec::new();
             for (doc, verdict) in &check.checked {
                 let key = SubjectKey::of_ref(&doc.contract);
                 let entry = match verdict {
@@ -1274,8 +1399,9 @@ impl CatalogAddon {
                         checked_at: None,
                     },
                 };
-                last.insert(key, entry);
+                changed.extend(self.set_last_check(key, entry));
             }
+            self.publish(changed);
         }
         let absent = check.state == Some(AddonState::Absent)
             || (check.state.is_none() && self.state() == AddonState::Absent);
@@ -1544,6 +1670,70 @@ impl CatalogAddon {
         }
     }
 
+    /// A read the dashboard forwards (`History`, `Audit`): the add-on's answer, or why there is
+    /// none.
+    pub async fn admin_query(
+        &self,
+        router: &Arc<Router>,
+        type_name: &'static str,
+        call: &'static str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, AdminError> {
+        if self.state() != AddonState::Live {
+            return Err(AdminError::NotConnected);
+        }
+        match router
+            .query_internal(type_name, payload, ADMIN_TIMEOUT, HashMap::new())
+            .await
+        {
+            Ok(answer) => {
+                self.metrics.catalog_addon_call(call, "ok");
+                Ok(answer)
+            }
+            Err(e) => Err(self.admin_error(call, &e)),
+        }
+    }
+
+    /// An admin command the dashboard forwards (`SetPolicy`, `Deprecate`, `Undeprecate`,
+    /// `Retire`), with `actor` and this hub's id written into it. Once the add-on accepted it the
+    /// lifecycle is read again at once, so this hub enforces it and its watchers hear of it
+    /// without waiting for the next refresh.
+    pub async fn admin_command(
+        &self,
+        router: &Arc<Router>,
+        type_name: &'static str,
+        payload: &[u8],
+        actor: &str,
+    ) -> Result<(), AdminError> {
+        if self.state() != AddonState::Live {
+            return Err(AdminError::NotConnected);
+        }
+        let payload =
+            stamp_actor(payload, actor, &self.config.hub_id).map_err(AdminError::Refused)?;
+        match router
+            .command_internal(type_name, payload, ADMIN_TIMEOUT, HashMap::new())
+            .await
+        {
+            Ok(()) => {
+                self.metrics.catalog_addon_call("admin", "ok");
+                self.refresh_lifecycle(router).await;
+                Ok(())
+            }
+            Err(e) => Err(self.admin_error("admin", &e)),
+        }
+    }
+
+    fn admin_error(&self, call: &'static str, e: &RouteError) -> AdminError {
+        let outcome = outcome(e);
+        self.metrics.catalog_addon_call(call, outcome);
+        match (outcome, e.code) {
+            ("refused", _) => AdminError::Refused(clip_bytes(&e.message, MAX_TEXT)),
+            // The add-on left between the state check and the call.
+            (_, ErrorCode::NoHandler) => AdminError::NotConnected,
+            _ => AdminError::Unavailable,
+        }
+    }
+
     /// Whether the session `instance` registers a contract the add-on judges (not only the
     /// add-on's own reserved types).
     fn has_checkable(&self, ctx: &ContextId, instance: &str) -> bool {
@@ -1705,7 +1895,7 @@ impl CatalogAddon {
                 .take(MAX_REASONS)
                 .map(|s| clip_bytes(s, MAX_TEXT))
                 .collect();
-            self.last_checks.lock().unwrap().insert(
+            let changed = self.set_last_check(
                 key.clone(),
                 LastCheck {
                     verdict: Some(r.verdict),
@@ -1713,6 +1903,7 @@ impl CatalogAddon {
                     checked_at: Some(now),
                 },
             );
+            self.publish(changed);
             if r.verdict.breaks() {
                 warn!(
                     instance = %crate::auth::clip(&item.instance),
@@ -1839,6 +2030,7 @@ impl CatalogAddon {
     /// when due, the catch-up, the records and the late checks.
     async fn work(&self, router: &Arc<Router>, refresh: bool) {
         self.sweep();
+        self.publish_due();
         if !self.live() {
             return;
         }

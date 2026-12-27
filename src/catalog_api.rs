@@ -180,6 +180,17 @@ pub struct AddonView {
     pub state: &'static str,
     /// Registrations admitted without the add-on's compatibility check.
     pub unchecked_registrations: u64,
+    /// The compatibility policies set per type, from the hub's last lifecycle reading, sorted by
+    /// type; a type without one follows the add-on's default policy.
+    pub policies: Vec<PolicyView>,
+}
+
+/// One type's compatibility policy.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PolicyView {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub policy: String,
 }
 
 impl AddonView {
@@ -188,6 +199,7 @@ impl AddonView {
         Self {
             state: "absent",
             unchecked_registrations: 0,
+            policies: Vec::new(),
         }
     }
 }
@@ -305,6 +317,11 @@ impl CatalogView {
         self.addon = AddonView {
             state: addon.state().as_str(),
             unchecked_registrations: addon.unchecked_registrations(),
+            policies: addon
+                .policies()
+                .into_iter()
+                .map(|(type_name, policy)| PolicyView { type_name, policy })
+                .collect(),
         };
         for e in &mut self.entries {
             e.lifecycle = LifecycleView::of(
@@ -481,7 +498,7 @@ mod tests {
         let json = serde_json::to_string(&CatalogView::of(&[], &[])).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":true,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0}}"#
+            r#"{"enabled":true,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0,"policies":[]}}"#
         );
     }
 
@@ -490,7 +507,7 @@ mod tests {
         let json = serde_json::to_string(&CatalogView::disabled()).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":false,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0}}"#
+            r#"{"enabled":false,"entries":[],"events":[],"conflicts":[],"addon":{"state":"absent","uncheckedRegistrations":0,"policies":[]}}"#
         );
     }
 

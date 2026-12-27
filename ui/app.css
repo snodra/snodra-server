@@ -644,3 +644,28 @@ ul.diff { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
 .diff-line.removed { border-left-color: var(--crit); background: var(--crit-wash); }
 .diff-line.changed { border-left-color: var(--warn); background: var(--warn-wash); }
 .diff-line.not-compared { border-left-style: dashed; color: var(--ink-2); }
+.addon-lost {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--warn-wash);
+  border: 1px solid var(--hairline);
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+}
+.addon-lost::before { content: "\25B2  "; color: var(--warn); }
+.subtabs { display: flex; gap: 4px; margin: 0 0 12px; border-bottom: 1px solid var(--hairline); }
+.subtab {
+  padding: 6px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  cursor: pointer;
+}
+.subtab[aria-selected="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
+.catalog-form { display: grid; gap: 8px; margin: 8px 0; }
+.catalog-form label { display: grid; gap: 4px; font-size: 12.5px; }
+.audit-detail { overflow-wrap: anywhere; font-size: 12px; }

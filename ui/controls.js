@@ -14,16 +14,16 @@ const HELP = 'Pause, resume, reset and dead-letter actions need the write token 
 
 /**
  * The write-token card: a password field while no write credential is held, else a note and a
- * button that forgets it. `onChange()` runs after either.
+ * button that forgets it. `onChange()` runs after either; `help` is the line under it.
  */
-export function writeTokenCard(onChange) {
+export function writeTokenCard(onChange, help = HELP) {
   const card = h('section', { class: 'card write-token', 'aria-label': 'Controls' });
   const render = () => {
     if (api.hasWriteToken()) {
       fill(card,
         h('div', { class: 'card-head' }, h('h2', null, 'Controls'),
           h('span', { class: 'meta' }, 'enabled for this tab')),
-        h('p', { class: 'note' }, HELP),
+        h('p', { class: 'note' }, help),
         h('button', { type: 'button', on: { click: () => { api.clearWriteToken(); render(); onChange(); } } },
           'Forget the write token'));
       return;
@@ -44,7 +44,7 @@ export function writeTokenCard(onChange) {
     fill(card,
       h('div', { class: 'card-head' }, h('h2', null, 'Controls'), h('span', { class: 'meta' }, 'read-only')),
       form,
-      h('p', { class: 'note' }, HELP));
+      h('p', { class: 'note' }, help));
   };
   render();
   return card;

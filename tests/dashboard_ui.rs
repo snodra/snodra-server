@@ -1947,3 +1947,133 @@ impl Drop for Devtools {
         let _ = self.child.wait();
     }
 }
+
+/// With the snodra-catalog add-on the page shows each contract's lifecycle and last check from
+/// the hub's caches, the recorded versions that are no longer live in a history section apart
+/// from the live rows (collapsed until opened), and the audit on its own tab. With the add-on
+/// lost, the banner counts the registrations accepted unchecked.
+#[tokio::test]
+async fn the_catalogue_page_shows_the_addon_s_lifecycle_history_and_audit() {
+    use common::catalog::{self, Answer, FakeCatalog, defaults};
+    use serde_json::json;
+    let Some(browser) = browser() else {
+        eprintln!("no Chrome or Chromium found: headless check skipped");
+        return;
+    };
+    let (grpc, http) = common::start_hub_with_http(Config {
+        catalog_refresh: Duration::from_millis(200),
+        ..config()
+    })
+    .await;
+    let http: SocketAddr = http.unwrap();
+    let profiles = std::env::temp_dir().join(format!(
+        "snodra-server-ui-catalog-addon-{}",
+        std::process::id()
+    ));
+    // The hashes of the live contract, once the hub has them: the history's version of it is the
+    // same documents.
+    let hashes = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+    let seen = std::sync::Arc::clone(&hashes);
+    let fake = FakeCatalog::start(grpc, move |t, r| match t {
+        catalog::LIFECYCLE => Answer::Json(json!({
+            "entries": [{"type": "orders.PlaceOrder", "kind": "command", "payloadVersion": 1,
+                "responseVersion": 1, "lifecycle": "deprecated", "message": "use <b>v2</b>",
+                "retireAt": "2099-01-01T00:00:00Z"}],
+            "policies": [{"type": "orders.PlaceOrder", "policy": "FULL_TRANSITIVE"}],
+            "at": "2026-12-27T00:00:00Z"
+        })),
+        catalog::HISTORY => Answer::Json(json!({"versions": [
+            {"type": "orders.PlaceOrder", "kind": "command", "payloadVersion": 1, "responseVersion": 1,
+             "payloadSchema": {"p": 1}, "responseSchema": {"r": 1}, "payloadHash": seen.lock().unwrap().0,
+             "responseHash": seen.lock().unwrap().1, "firstSeen": "2026-12-01T00:00:00Z",
+             "lastSeen": "2026-12-27T00:00:00Z", "services": ["orders"]},
+            {"type": "orders.RetiredThing", "kind": "command", "payloadVersion": 3, "responseVersion": 1,
+             "payloadSchema": {"type": "object"}, "responseSchema": {"type": "object"},
+             "payloadHash": "old", "responseHash": "old", "firstSeen": "2026-10-01T00:00:00Z",
+             "lastSeen": "2026-11-01T00:00:00Z", "services": ["legacy-service"]}
+        ]})),
+        catalog::AUDIT => Answer::Json(json!({"entries": [
+            {"id": 9, "at": "2026-12-27T10:00:00Z", "actor": "write-token", "hubId": "hub-a",
+             "action": "deprecated", "subject": {"type": "orders.PlaceOrder", "kind": "command",
+             "payloadVersion": 1, "responseVersion": 1}, "detail": {"message": "use v2"}}
+        ]})),
+        _ => defaults(t, r),
+    })
+    .await;
+    let pod = FakeClient::register(grpc, "orders", &["orders.PlaceOrder"], &[]).await;
+    fake.wait_for(catalog::RECORD, 1).await;
+    fake.wait_for(catalog::LIFECYCLE, 1).await;
+    let (_, body) = http_get(http, "/api/v1/catalog").await;
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["entries"][0]["lifecycle"], "deprecated", "{view}");
+    *hashes.lock().unwrap() = (
+        view["entries"][0]["payloadHash"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        view["entries"][0]["responseHash"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+
+    let (dom, _) = rendered(&browser, http, "catalog", &profiles.join("closed")).await;
+    for marker in [
+        ">Lifecycle</th>",
+        ">Last check</th>",
+        ">deprecated</span>",
+        ">new</span>",
+        ">History</button>",
+        "aria-expanded=\"false\" aria-controls=\"catalog-history\"",
+        ">Audit</button>",
+        "FULL_TRANSITIVE",
+    ] {
+        assert!(dom.contains(marker), "{marker:?} missing in {dom}");
+    }
+    assert!(
+        !dom.contains("orders.RetiredThing"),
+        "history collapsed: {dom}"
+    );
+    assert!(!dom.contains("<b>v2</b>"), "{dom}");
+    assert!(
+        !dom.contains(">Deprecate…</button>"),
+        "no actions without a write credential"
+    );
+
+    let (dom, _) = rendered(
+        &browser,
+        http,
+        "catalog?history=1",
+        &profiles.join("history"),
+    )
+    .await;
+    assert!(dom.contains("orders.RetiredThing"), "{dom}");
+    assert!(dom.contains("legacy-service"), "{dom}");
+    // The live contract is in the live table only, never in the history.
+    let history = dom.split("aria-label=\"History\"").last().unwrap();
+    assert!(
+        !history.contains(">orders.PlaceOrder</button>"),
+        "{history}"
+    );
+
+    let (dom, _) = rendered(&browser, http, "catalog?tab=audit", &profiles.join("audit")).await;
+    for marker in [
+        ">deprecated</span>",
+        "write-token",
+        "hub-a",
+        "orders.PlaceOrder (payload 1, response 1)",
+    ] {
+        assert!(dom.contains(marker), "{marker:?} missing in {dom}");
+    }
+
+    // The add-on goes away: the banner says what was accepted unchecked.
+    fake.disconnect();
+    let late = FakeClient::register(grpc, "billing", &["billing.Charge"], &[]).await;
+    let (dom, _) = rendered(&browser, http, "catalog", &profiles.join("lost")).await;
+    assert!(
+        dom.contains("snodra-catalog is unreachable: 1 registrations were accepted unchecked"),
+        "{dom}"
+    );
+    let _ = std::fs::remove_dir_all(&profiles);
+    drop((pod, late));
+}

@@ -1294,3 +1294,444 @@ async fn a_record_queued_while_the_addon_is_lost_is_sent_with_the_documents() {
         .unwrap();
     assert_eq!(command["payloadSchema"], json!({"p": 1}));
 }
+
+// ---- Lifecycle refresh, the publish path to Watch and the HTTP admin API ---------------------
+
+const WRITE: &str = "write-token-0123456789abcdef";
+const READ: &str = "read-token-0123456789abcdef";
+
+/// `method` `path` on the dashboard API with `token` as the bearer and `body` as JSON.
+async fn http_json(
+    http: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let auth = token.map(|t| format!("Bearer {t}"));
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(a) = &auth {
+        headers.push(("Authorization", a.as_str()));
+    }
+    let bytes = body.map(|b| b.to_string()).unwrap_or_default();
+    if !bytes.is_empty() {
+        headers.push(("Content-Type", "application/json"));
+    }
+    let r = common::http_send(
+        http,
+        method,
+        path,
+        &headers,
+        bytes.as_bytes(),
+        Duration::from_secs(10),
+    )
+    .await;
+    let v = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+    (r.status, v)
+}
+
+#[tokio::test]
+async fn lifecycle_cache_refreshes_and_survives_addon_loss() {
+    let (addr, http) = hub(config()).await;
+    let deprecated = Arc::new(AtomicBool::new(false));
+    let fake = {
+        let deprecated = Arc::clone(&deprecated);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::LIFECYCLE if deprecated.load(Ordering::SeqCst) => Answer::Json(lifecycle(
+                json!([place_entry("deprecated", "move to v2", None)]),
+            )),
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    let reads = fake.wait_for(catalog::LIFECYCLE, 1).await.len();
+    let entry = |http| async move {
+        let (_, body) = http_get(http, "/api/v1/catalog").await;
+        serde_json::from_str::<Value>(&body).unwrap()["entries"][0].clone()
+    };
+    assert_eq!(entry(http).await["lifecycle"], "active");
+    // The next refresh (every 100 ms here) takes the deprecation in.
+    deprecated.store(true, Ordering::SeqCst);
+    wait_for_lifecycle(&fake, reads + 1).await;
+    assert_eq!(entry(http).await["lifecycle"], "deprecated");
+    assert_eq!(entry(http).await["deprecationMessage"], "move to v2");
+    // The add-on goes away: the last cache is kept, and enforced.
+    fake.disconnect();
+    wait_for_state(http, "lost").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(entry(http).await["lifecycle"], "deprecated");
+    let mut sender = FakeClient::register(addr, "billing", &[], &[]).await;
+    sender
+        .tx
+        .send(request("r1", RequestKind::Command, PLACE, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_notice(&mut sender).await.kind,
+        NoticeKind::Deprecated as i32
+    );
+}
+
+#[tokio::test]
+async fn retire_at_in_the_past_refuses_new_registrations() {
+    let (addr, _http) = hub(config()).await;
+    // Deprecated with a retirement date one second ahead: it passes while the pod serves.
+    let at = std::time::SystemTime::now() + Duration::from_secs(1);
+    let retire_at = snodra_server::catalog_api::rfc3339(at);
+    let fake = {
+        let retire_at = retire_at.clone();
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::LIFECYCLE => Answer::Json(lifecycle(json!([place_entry(
+                "deprecated",
+                "move to v2",
+                Some(&retire_at)
+            )]))),
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    wait_for_lifecycle(&fake, 1).await;
+    let mut serving = register_orders(addr).await;
+    serving.expect_ack().await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The serving pod keeps serving and requests still route to it.
+    let sender = FakeClient::register(addr, "billing", &[], &[]).await;
+    sender
+        .tx
+        .send(request("r1", RequestKind::Command, PLACE, json!({})))
+        .await
+        .unwrap();
+    loop {
+        match serving.next_within(Duration::from_secs(5)).await {
+            Some(Ok(ServerMessage {
+                message: Some(server_message::Message::Request(r)),
+            })) => {
+                assert_eq!(r.r#type, PLACE);
+                break;
+            }
+            Some(Ok(_)) => continue,
+            other => panic!("the request was not routed: {other:?}"),
+        }
+    }
+    // A new registration of the contract is refused.
+    let mut late = register_orders(addr).await;
+    let status = late.expect_closed().await;
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains("retired"), "{}", status.message());
+}
+
+#[tokio::test]
+async fn watch_reports_lifecycle_change() {
+    use snodra_server::proto::{CatalogChangeOp, WatchCatalogRequest, catalog_change};
+    use tokio_stream::StreamExt;
+    let (addr, _http) = hub(config()).await;
+    let deprecated = Arc::new(AtomicBool::new(false));
+    let fake = {
+        let deprecated = Arc::clone(&deprecated);
+        FakeCatalog::start(addr, move |t, r| match t {
+            catalog::LIFECYCLE if deprecated.load(Ordering::SeqCst) => {
+                Answer::Json(lifecycle(json!([place_entry(
+                    "deprecated",
+                    "move to v2",
+                    Some("2099-01-01T00:00:00Z")
+                )])))
+            }
+            _ => defaults(t, r),
+        })
+        .await
+    };
+    let mut pod = register_orders(addr).await;
+    pod.expect_ack().await;
+    fake.wait_for(catalog::RECORD, 1).await;
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut watch = CatalogClient::new(channel)
+        .watch(WatchCatalogRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    // The snapshot, then SYNCED.
+    loop {
+        let c = watch.next().await.unwrap().unwrap();
+        if c.op() == CatalogChangeOp::Synced {
+            break;
+        }
+    }
+    deprecated.store(true, Ordering::SeqCst);
+    let changed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let c = watch.next().await.unwrap().unwrap();
+            if c.op() == CatalogChangeOp::Changed
+                && let Some(catalog_change::Subject::Entry(e)) = &c.subject
+                && e.r#type == PLACE
+            {
+                return e.clone();
+            }
+        }
+    })
+    .await
+    .expect("a CHANGED for the deprecated contract");
+    assert_eq!(changed.lifecycle, ContractLifecycle::Deprecated as i32);
+    assert_eq!(changed.deprecation_message, "move to v2");
+    assert!(changed.retire_at_ms > 0);
+    let check = changed.last_check.expect("its last check");
+    assert_eq!(check.verdict, CompatibilityVerdict::New as i32);
+    // Refreshes that change nothing tell nothing.
+    let quiet = tokio::time::timeout(Duration::from_millis(400), watch.next()).await;
+    assert!(quiet.is_err(), "no CHANGED without a change: {quiet:?}");
+}
+
+/// A hub with the add-on, a write token and an ACL in `enforce` with an admin and a plain entry.
+async fn admin_hub(write: Option<&str>) -> (SocketAddr, SocketAddr, TempDir) {
+    let dir = TempDir::new();
+    let mut text = acl_entry("tok-plain", "plain", &[], &[]);
+    text.push_str(&format!(
+        "[[token]]\ntoken_sha256 = \"{}\"\nservice = \"platform-admin\"\ncatalog-admin = true\n\n",
+        snodra_server::auth::hash_token("tok-admin")
+    ));
+    text.push_str(&format!(
+        "[[token]]\ntoken_sha256 = \"{}\"\nservice = \"snodra-catalog\"\ncatalog = true\n\n",
+        snodra_server::auth::hash_token("tok-catalog")
+    ));
+    let acl = dir.write("acl.toml", &text);
+    let (addr, http) = hub(Config {
+        catalog_refresh: Duration::from_millis(100),
+        dashboard_token: Some(snodra_server::auth::Secret::new(READ)),
+        dashboard_write_token: write.map(snodra_server::auth::Secret::new),
+        ..auth_config(AuthMode::Enforce, &acl)
+    })
+    .await;
+    (addr, http, dir)
+}
+
+async fn admin_fake(
+    addr: SocketAddr,
+    answer: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static,
+) -> FakeCatalog {
+    let mut c = FakeClient::register_spec(
+        addr,
+        &Spec {
+            service: catalog::SERVICE,
+            queries: catalog::QUERIES.to_vec(),
+            commands: catalog::COMMANDS.to_vec(),
+            token: Some("tok-catalog"),
+            ..Spec::default()
+        },
+    )
+    .await;
+    c.expect_ack().await;
+    FakeCatalog::run(c, answer)
+}
+
+fn place_ref() -> Value {
+    json!({"type": PLACE, "kind": "command", "payloadVersion": 1, "responseVersion": 1})
+}
+
+#[tokio::test]
+async fn admin_write_needs_catalog_admin_or_write_token() {
+    let (addr, http, _dir) = admin_hub(Some(WRITE)).await;
+    let fake = admin_fake(addr, defaults).await;
+    let policy = || Some(json!({"policy": "FULL"}));
+    let path = "/api/v1/catalog/policies/orders.PlaceOrder";
+    assert_eq!(http_json(http, "PUT", path, None, policy()).await.0, 401);
+    assert_eq!(
+        http_json(http, "PUT", path, Some("nope"), policy()).await.0,
+        401
+    );
+    let (status, body) = http_json(http, "PUT", path, Some(READ), policy()).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("read-only"),
+        "{body}"
+    );
+    let (status, body) = http_json(http, "PUT", path, Some("tok-plain"), policy()).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("catalog-admin"),
+        "{body}"
+    );
+    assert!(fake.of(catalog::SET_POLICY).is_empty());
+    assert_eq!(
+        http_json(http, "PUT", path, Some(WRITE), policy()).await.0,
+        200
+    );
+    assert_eq!(
+        http_json(http, "PUT", path, Some("tok-admin"), policy())
+            .await
+            .0,
+        200
+    );
+    assert_eq!(fake.of(catalog::SET_POLICY).len(), 2);
+    // Reads take the dashboard token, like every other read.
+    assert_eq!(
+        http_json(http, "GET", "/api/v1/catalog/history", None, None)
+            .await
+            .0,
+        401
+    );
+    let (status, body) = http_json(
+        http,
+        "GET",
+        "/api/v1/catalog/audit?limit=5",
+        Some(READ),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["entries"], json!([]));
+    assert_eq!(fake.of(catalog::AUDIT)[0]["limit"], 5);
+    // Without a write token or any catalog-admin entry the actions are disabled.
+    let (_addr2, http2) = hub(config()).await;
+    let (status, body) = http_json(http2, "PUT", path, Some(WRITE), policy()).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("disabled"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn admin_action_is_forwarded_with_actor() {
+    let (addr, http, _dir) = admin_hub(Some(WRITE)).await;
+    let fake = admin_fake(addr, |t, r| match t {
+        catalog::RETIRE => Answer::Refuse(
+            "INVALID_REQUEST",
+            "orders.PlaceOrder is not deprecated".into(),
+        ),
+        catalog::HISTORY => Answer::Json(json!({"versions": [], "next": "c2"})),
+        _ => defaults(t, r),
+    })
+    .await;
+    let (status, body) = http_json(
+        http,
+        "POST",
+        "/api/v1/catalog/lifecycle/deprecate",
+        Some(WRITE),
+        Some(json!({"contract": place_ref(), "message": "move to v2",
+            "retireAt": "2099-01-01T00:00:00Z", "actor": "forged"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let seen = fake.of(catalog::DEPRECATE);
+    assert_eq!(seen[0]["actor"], "write-token");
+    assert!(seen[0]["hubId"].as_str().is_some_and(|h| !h.is_empty()));
+    assert_eq!(seen[0]["message"], "move to v2");
+    assert_eq!(seen[0]["retireAt"], "2099-01-01T00:00:00Z");
+    assert_eq!(seen[0]["contract"], place_ref());
+    for (action, token, actor) in [
+        ("undeprecate", "tok-admin", "platform-admin"),
+        ("retire", "tok-admin", "platform-admin"),
+    ] {
+        let (status, body) = http_json(
+            http,
+            "POST",
+            &format!("/api/v1/catalog/lifecycle/{action}"),
+            Some(token),
+            Some(json!({"contract": place_ref()})),
+        )
+        .await;
+        if action == "retire" {
+            // The add-on's refusal is a 400 with its message.
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(body["error"], "orders.PlaceOrder is not deprecated");
+        } else {
+            assert_eq!(status, 200, "{body}");
+        }
+        let t = if action == "retire" {
+            catalog::RETIRE
+        } else {
+            catalog::UNDEPRECATE
+        };
+        assert_eq!(fake.of(t)[0]["actor"], actor);
+    }
+    let (_, _) = http_json(
+        http,
+        "PUT",
+        "/api/v1/catalog/policies/orders.PlaceOrder",
+        Some("tok-admin"),
+        Some(json!({"policy": "BACKWARD_TRANSITIVE"})),
+    )
+    .await;
+    let set = fake.of(catalog::SET_POLICY);
+    assert_eq!(
+        (&set[0]["type"], &set[0]["policy"], &set[0]["actor"]),
+        (
+            &json!(PLACE),
+            &json!("BACKWARD_TRANSITIVE"),
+            &json!("platform-admin")
+        )
+    );
+    // A malformed body never reaches the add-on.
+    let (status, _) = http_json(
+        http,
+        "POST",
+        "/api/v1/catalog/lifecycle/retire",
+        Some(WRITE),
+        Some(json!({"contract": "nope"})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(fake.of(catalog::RETIRE).len(), 1);
+    // History passes its filters and the cursor through.
+    let (status, body) = http_json(
+        http,
+        "GET",
+        "/api/v1/catalog/history?type=orders.PlaceOrder&limit=10&after=c1",
+        Some(READ),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["next"], "c2");
+    assert_eq!(
+        fake.of(catalog::HISTORY)[0],
+        json!({"type": PLACE, "limit": 10, "after": "c1"})
+    );
+}
+
+/// Waits until the add-on state (read with the dashboard token) is `state`.
+async fn wait_for_state_read(http: SocketAddr, state: &str) {
+    for _ in 0..500 {
+        let (_, v) = http_json(http, "GET", "/api/v1/catalog", Some(READ), None).await;
+        if v["addon"]["state"] == state {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the add-on never became {state}");
+}
+
+#[tokio::test]
+async fn admin_without_addon_is_503() {
+    let (addr, http, _dir) = admin_hub(Some(WRITE)).await;
+    let body = || Some(json!({"contract": place_ref()}));
+    let path = "/api/v1/catalog/lifecycle/retire";
+    let expect_503 = |(status, body): (u16, Value)| {
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["error"], "snodra-catalog is not connected");
+    };
+    // Absent.
+    expect_503(http_json(http, "POST", path, Some(WRITE), body()).await);
+    expect_503(http_json(http, "GET", "/api/v1/catalog/history", Some(READ), None).await);
+    // Lost.
+    let fake = admin_fake(addr, defaults).await;
+    wait_for_state_read(http, "live").await;
+    fake.disconnect();
+    wait_for_state_read(http, "lost").await;
+    expect_503(http_json(http, "POST", path, Some(WRITE), body()).await);
+    expect_503(http_json(http, "GET", "/api/v1/catalog/audit", Some(READ), None).await);
+    // Live, but its database is down: the add-on answers UNAVAILABLE, a 503 too.
+    let _down = admin_fake(addr, |t, r| match t {
+        catalog::RETIRE => Answer::Refuse("UNAVAILABLE", "the database is unreachable".into()),
+        _ => defaults(t, r),
+    })
+    .await;
+    wait_for_state_read(http, "live").await;
+    let (status, body) = http_json(http, "POST", path, Some(WRITE), body()).await;
+    assert_eq!(status, 503, "{body}");
+}

@@ -866,6 +866,35 @@ impl Registry {
         }
     }
 
+    /// Tells the watchers that what the snodra-catalog add-on says about these contracts and
+    /// event contracts changed (their lifecycle or last check, kept outside the registry): a
+    /// `Changed` for each one live now, sent under the `inner` lock like every other change so a
+    /// watcher subscribing meanwhile misses none. Those not live are skipped. Returns how many
+    /// were sent.
+    pub fn publish_changed(&self, contracts: &[ContractKey], events: &[EventKey]) -> usize {
+        if self.changes.receiver_count() == 0 {
+            return 0;
+        }
+        let inner = self.inner.lock().unwrap();
+        let changes: Vec<CatalogChangeEvent> =
+            contracts
+                .iter()
+                .filter_map(|key| {
+                    inner.contracts.get(key).map(|c| {
+                        CatalogChangeEvent::Changed(Subject::Contract(snapshot_of(key, c)))
+                    })
+                })
+                .chain(events.iter().filter_map(|key| {
+                    inner.events.get(key).map(|e| {
+                        CatalogChangeEvent::Changed(Subject::Event(event_snapshot(key, e)))
+                    })
+                }))
+                .collect();
+        let sent = changes.len();
+        self.publish(changes);
+        sent
+    }
+
     /// The live catalogue (every contract, then every event contract, in key order, hashes
     /// empty) and a receiver of every change after it, both taken under one lock.
     pub fn watch_catalog(&self) -> (Vec<Subject>, broadcast::Receiver<CatalogChangeEvent>) {
