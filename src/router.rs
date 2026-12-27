@@ -806,6 +806,11 @@ impl Router {
         &self.catalog_addon
     }
 
+    /// Whether the catalogue is on (`SNODRA_SERVER_CATALOG`).
+    pub fn catalog_enabled(&self) -> bool {
+        self.config.catalog
+    }
+
     /// Counts a request that reached its terminal state on its `(sender service, type)` edge.
     /// `latency` is `None` for a request answered without being routed.
     fn record_edge(

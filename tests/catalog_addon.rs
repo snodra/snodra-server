@@ -703,7 +703,7 @@ async fn the_grpc_catalogue_carries_the_last_check_and_the_lifecycle() {
         .await
         .unwrap();
     let list = CatalogClient::new(channel)
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner();

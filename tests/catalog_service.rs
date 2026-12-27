@@ -6,15 +6,17 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use common::{FakeClient, TempDir, acl_entry, auth_config, start_hub};
+use common::{
+    FakeClient, TempDir, acl_entry, auth_config, http_get, start_hub, start_hub_with_http,
+};
 use snodra_server::auth::AuthMode;
 use snodra_server::config::Config;
 use snodra_server::proto::catalog_client::CatalogClient;
 use snodra_server::proto::{
     CatalogChange, CatalogChangeOp, CatalogEntry, ContractKind, ContractLifecycle, Credentials,
-    ErrorCode, EventContract, GetCatalogRequest, ListCatalogRequest, MessageContract, Register,
-    RequestKind, RequestMode, WatchCatalogRequest, catalog_change, client_message, credentials,
-    server_message,
+    ErrorCode, EventContract, GetCatalogRequest, GetEventCatalogRequest, ListCatalogRequest,
+    MessageContract, Register, RequestKind, RequestMode, WatchCatalogRequest, catalog_change,
+    client_message, credentials, server_message,
 };
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status, Streaming};
@@ -126,7 +128,7 @@ async fn list_returns_every_live_contract_sorted_by_type() {
 
     let entries = client(addr)
         .await
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -149,7 +151,7 @@ async fn list_of_an_empty_hub_is_empty() {
     let addr = start_hub(Config::default()).await;
     let entries = client(addr)
         .await
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -165,7 +167,7 @@ async fn list_names_every_instance_serving_a_contract() {
 
     let entries = client(addr)
         .await
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -261,7 +263,7 @@ async fn a_contract_leaves_the_catalogue_with_its_last_instance() {
     let mut catalog = client(addr).await;
     assert_eq!(
         catalog
-            .list(ListCatalogRequest {})
+            .list(ListCatalogRequest::default())
             .await
             .unwrap()
             .into_inner()
@@ -274,7 +276,7 @@ async fn a_contract_leaves_the_catalogue_with_its_last_instance() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         let entries = catalog
-            .list(ListCatalogRequest {})
+            .list(ListCatalogRequest::default())
             .await
             .unwrap()
             .into_inner()
@@ -308,12 +310,15 @@ async fn enforce_refuses_a_catalog_call_without_a_valid_credential() {
     let _orders = serve_orders(addr, Some("tok-orders")).await;
     let mut catalog = client(addr).await;
 
-    let status = catalog.list(ListCatalogRequest {}).await.unwrap_err();
+    let status = catalog
+        .list(ListCatalogRequest::default())
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), Code::Unauthenticated);
     let status = catalog.get(get("orders.GetOrder", 2, 1)).await.unwrap_err();
     assert_eq!(status.code(), Code::Unauthenticated);
     let status = catalog
-        .list(with_token(ListCatalogRequest {}, "not-a-token"))
+        .list(with_token(ListCatalogRequest::default(), "not-a-token"))
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::Unauthenticated);
@@ -326,7 +331,7 @@ async fn enforce_serves_a_catalog_call_with_a_registered_token() {
     let mut catalog = client(addr).await;
 
     let entries = catalog
-        .list(with_token(ListCatalogRequest {}, "tok-orders"))
+        .list(with_token(ListCatalogRequest::default(), "tok-orders"))
         .await
         .unwrap()
         .into_inner()
@@ -347,7 +352,7 @@ async fn permissive_serves_an_unauthenticated_catalog_call() {
     let mut catalog = client(addr).await;
 
     let entries = catalog
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -808,7 +813,7 @@ mod mtls {
         let entries = hub
             .catalog(&orders_id)
             .await
-            .list(ListCatalogRequest {})
+            .list(ListCatalogRequest::default())
             .await
             .unwrap()
             .into_inner()
@@ -819,7 +824,10 @@ mod mtls {
         for spec in [ClientSpec::service("nobody"), ClientSpec::default()] {
             let other = hub.identity("other", &spec);
             let mut catalog = hub.catalog(&other).await;
-            let status = catalog.list(ListCatalogRequest {}).await.unwrap_err();
+            let status = catalog
+                .list(ListCatalogRequest::default())
+                .await
+                .unwrap_err();
             assert_eq!(status.code(), Code::Unauthenticated);
             let status = catalog.get(get("orders.GetOrder", 2, 1)).await.unwrap_err();
             assert_eq!(status.code(), Code::Unauthenticated);
@@ -872,7 +880,7 @@ async fn usage_of(
     versions: (u32, u32),
 ) -> (u64, i64) {
     let entries = catalog
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -1149,4 +1157,289 @@ async fn usage_counts_a_request_routed_again_after_a_queue_once() {
         2,
         "two requests, the one routed again counted once"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Discovery: every flag and hash, the event contracts, and one event contract by key.
+
+const SHARED_PAYLOAD: &[u8] = br#"{"properties":{"q":{"type":"string"}},"type":"object"}"#;
+const PLACED_SCHEMA: &[u8] = br#"{"properties":{"orderId":{"type":"string"}},"type":"object"}"#;
+
+/// A `Register` of `orders` with a shared query (`orders.Search`), a subscription query
+/// (`orders.Watch`), a command whose schemas are overrides (`orders.Cancel`), and an event contract
+/// (`orders.OrderPlaced`, payload 2, an override).
+fn discovery(instance_id: &str) -> Register {
+    let mut search = contract(
+        "orders.Search",
+        ContractKind::Query,
+        (1, 1),
+        SHARED_PAYLOAD,
+        GET_RESPONSE,
+    );
+    search.shared = true;
+    let mut watch = contract(
+        "orders.Watch",
+        ContractKind::Query,
+        (1, 1),
+        GET_PAYLOAD,
+        GET_RESPONSE,
+    );
+    watch.subscription = true;
+    let mut cancel = contract(
+        "orders.Cancel",
+        ContractKind::Command,
+        (1, 1),
+        PLACE_PAYLOAD,
+        PLACE_RESPONSE,
+    );
+    cancel.schema_override = true;
+    Register {
+        instance_id: instance_id.to_string(),
+        service_name: "orders".to_string(),
+        command_types: vec!["orders.Cancel".to_string()],
+        query_types: vec!["orders.Watch".to_string()],
+        shared_query_types: vec!["orders.Search".to_string()],
+        subscription_query_types: vec!["orders.Watch".to_string()],
+        contracts: vec![search, watch, cancel],
+        event_contracts: vec![EventContract {
+            r#type: "orders.OrderPlaced".to_string(),
+            payload_version: 2,
+            payload_schema: PLACED_SCHEMA.to_vec(),
+            schema_override: true,
+        }],
+        initial_permits: common::PERMITS,
+        client_version: "fake-client/1.0".into(),
+        ..Register::default()
+    }
+}
+
+async fn serve_discovery(addr: SocketAddr) -> FakeClient {
+    let mut c = FakeClient::connect(addr).await;
+    let id = c.instance_id.clone();
+    c.send_raw_register(discovery(&id)).await;
+    c.expect_ack().await;
+    c
+}
+
+fn list_with_events() -> ListCatalogRequest {
+    ListCatalogRequest {
+        include_events: true,
+    }
+}
+
+fn get_event(type_name: &str, payload_version: u32) -> GetEventCatalogRequest {
+    GetEventCatalogRequest {
+        r#type: type_name.to_string(),
+        payload_version,
+    }
+}
+
+#[tokio::test]
+async fn list_carries_flags_and_hashes() {
+    let (addr, http) = start_hub_with_http(Config {
+        http_listen: Some("127.0.0.1:0".parse().unwrap()),
+        ..Config::default()
+    })
+    .await;
+    let _orders = serve_discovery(addr).await;
+
+    let listed = client(addr)
+        .await
+        .list(list_with_events())
+        .await
+        .unwrap()
+        .into_inner();
+    let (status, body) = http_get(http.unwrap(), "/api/v1/catalog").await;
+    assert_eq!(status, 200, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    let types: Vec<_> = listed.entries.iter().map(|e| e.r#type.as_str()).collect();
+    assert_eq!(types, ["orders.Cancel", "orders.Search", "orders.Watch"]);
+    let flags: Vec<_> = listed
+        .entries
+        .iter()
+        .map(|e| (e.shared, e.subscription, e.schema_override))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false)
+        ]
+    );
+    let entries = json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), listed.entries.len());
+    for (entry, view) in listed.entries.iter().zip(entries) {
+        assert_eq!(view["type"], entry.r#type.as_str());
+        assert_eq!(view["payloadHash"], entry.payload_hash.as_str());
+        assert_eq!(view["responseHash"], entry.response_hash.as_str());
+        assert_eq!(view["schemaOverride"], entry.schema_override);
+        assert_eq!(entry.payload_hash.len(), 64, "{entry:?}");
+        assert_eq!(entry.response_hash.len(), 64, "{entry:?}");
+    }
+
+    assert_eq!(listed.events.len(), 1);
+    let event = &listed.events[0];
+    let view = &json["events"][0];
+    assert_eq!(view["type"], event.r#type.as_str());
+    assert_eq!(view["hash"], event.payload_hash.as_str());
+    assert_eq!(event.payload_hash.len(), 64);
+    assert!(event.schema_override);
+    assert_eq!(view["schemaOverride"], true);
+}
+
+#[tokio::test]
+async fn list_includes_events_only_when_asked() {
+    let addr = start_hub(Config::default()).await;
+    let orders = serve_discovery(addr).await;
+    let mut catalog = client(addr).await;
+
+    let plain = catalog
+        .list(ListCatalogRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(plain.entries.len(), 3);
+    assert!(plain.events.is_empty(), "{:?}", plain.events);
+
+    let with_events = catalog.list(list_with_events()).await.unwrap().into_inner();
+    assert_eq!(with_events.entries, plain.entries);
+    assert_eq!(with_events.events.len(), 1);
+    let event = &with_events.events[0];
+    assert_eq!(event.r#type, "orders.OrderPlaced");
+    assert_eq!(event.payload_version, 2);
+    assert_eq!(event.payload_schema, PLACED_SCHEMA);
+    assert_eq!(event.services, ["orders"]);
+    assert_eq!(event.instances, [orders.instance_id.as_str()]);
+    assert_eq!(event.lifecycle(), ContractLifecycle::Active);
+}
+
+#[tokio::test]
+async fn get_event_reads_one_event_contract() {
+    let addr = start_hub(Config::default()).await;
+    let orders = serve_discovery(addr).await;
+    let mut catalog = client(addr).await;
+
+    let event = catalog
+        .get_event(get_event("orders.OrderPlaced", 2))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(event.r#type, "orders.OrderPlaced");
+    assert_eq!(event.payload_version, 2);
+    assert_eq!(event.payload_schema, PLACED_SCHEMA);
+    assert_eq!(event.instances, [orders.instance_id.as_str()]);
+    assert!(event.schema_override);
+    assert_eq!(event.payload_hash.len(), 64);
+
+    for (type_name, version) in [
+        ("orders.OrderPlaced", 1),
+        ("orders.OrderPlaced", 0),
+        ("orders.Unknown", 2),
+        // A command is not an event contract.
+        ("orders.Cancel", 1),
+    ] {
+        let status = catalog
+            .get_event(get_event(type_name, version))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::NotFound, "{type_name} {version}");
+    }
+    assert_eq!(
+        catalog
+            .get_event(get_event("orders.OrderPlaced", 1))
+            .await
+            .unwrap_err()
+            .message(),
+        "no live event contract orders.OrderPlaced (payload 1)"
+    );
+    let status = catalog.get_event(get_event("", 1)).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+
+    // The last consumer leaves: NOT_FOUND.
+    drop(orders);
+    for _ in 0..300 {
+        if catalog
+            .get_event(get_event("orders.OrderPlaced", 2))
+            .await
+            .is_err_and(|s| s.code() == Code::NotFound)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the event contract outlived its last consumer");
+}
+
+#[tokio::test]
+async fn list_keeps_an_event_and_a_command_of_one_name_apart() {
+    let addr = start_hub(Config::default()).await;
+    let mut c = FakeClient::connect(addr).await;
+    let id = c.instance_id.clone();
+    let mut reg = single(&id, "orders.Placed", PLACE_PAYLOAD);
+    reg.event_contracts = vec![EventContract {
+        r#type: "orders.Placed".to_string(),
+        payload_version: 1,
+        payload_schema: PLACED_SCHEMA.to_vec(),
+        schema_override: false,
+    }];
+    c.send_raw_register(reg).await;
+    c.expect_ack().await;
+    let mut catalog = client(addr).await;
+
+    let listed = catalog.list(list_with_events()).await.unwrap().into_inner();
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].r#type, "orders.Placed");
+    assert_eq!(listed.entries[0].kind, ContractKind::Command as i32);
+    assert_eq!(listed.entries[0].payload_schema, PLACE_PAYLOAD);
+    assert_eq!(listed.events.len(), 1);
+    assert_eq!(listed.events[0].r#type, "orders.Placed");
+    assert_eq!(listed.events[0].payload_schema, PLACED_SCHEMA);
+
+    let command = catalog
+        .get(get("orders.Placed", 1, 1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(command.payload_schema, PLACE_PAYLOAD);
+    let event = catalog
+        .get_event(get_event("orders.Placed", 1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(event.payload_schema, PLACED_SCHEMA);
+}
+
+#[tokio::test]
+async fn catalogue_off_lists_no_events() {
+    let addr = start_hub(Config {
+        catalog: false,
+        ..Config::default()
+    })
+    .await;
+    let _orders = serve_discovery(addr).await;
+    let mut catalog = client(addr).await;
+
+    let listed = catalog.list(list_with_events()).await.unwrap().into_inner();
+    assert!(listed.entries.is_empty());
+    assert!(listed.events.is_empty());
+    let status = catalog
+        .get_event(get_event("orders.OrderPlaced", 2))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    let status = catalog.get(get("orders.Cancel", 1, 1)).await.unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn get_event_requires_authentication_like_list() {
+    let (addr, _dir) = auth_hub(AuthMode::Enforce).await;
+    let mut catalog = client(addr).await;
+    let status = catalog
+        .get_event(get_event("orders.OrderPlaced", 1))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unauthenticated);
 }

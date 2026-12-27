@@ -38,10 +38,12 @@ service Hub {
 // sorted, no insignificant whitespace. A hub whose catalogue is switched off answers List with an
 // empty list, Get with NOT_FOUND, and Watch with SYNCED only.
 service Catalog {
-  // Every live contract, commands and queries.
+  // Every live contract, commands and queries; with include_events, the live event contracts too.
   rpc List(ListCatalogRequest) returns (ListCatalogResponse);
   // One live contract, matched by type and versions; NOT_FOUND when no instance serves it.
   rpc Get(GetCatalogRequest) returns (CatalogEntry);
+  // One live event contract, matched by type and version; NOT_FOUND when no consumer is live.
+  rpc GetEvent(GetEventCatalogRequest) returns (EventCatalogEntry);
   // The live catalogue, then every change: first one ADDED per live contract and per live event
   // contract, then SYNCED, then one message per change. A watcher more than 1024 changes behind is
   // closed with RESOURCE_EXHAUSTED and should watch again. A hub with the catalogue off sends SYNCED
@@ -903,6 +905,17 @@ message TypeOwnership {
   bool shared = 7;
   // Every owning service, sorted (one entry for an exclusive type).
   repeated string owner_services = 8;
+  // The live contracts of the type, versions only (no schemas), sorted by payload version, then
+  // response version; empty with the catalogue off.
+  repeated ContractVersions contracts = 9;
+}
+
+// One live contract of a type in the topology.
+message ContractVersions {
+  uint32 payload_version = 1;
+  uint32 response_version = 2;
+  // Instances serving this contract.
+  uint32 live_instances = 3;
 }
 
 message TopologyTotals {
@@ -948,16 +961,34 @@ message CatalogEntry {
   // The snodra-catalog add-on's last compatibility check of this contract on this hub; absent
   // when it was never checked here.
   CompatibilityCheck last_check = 14;
+  // Registered through Register.shared_query_types: many services may own it.
+  bool shared = 15;
+  // Registered through Register.subscription_query_types.
+  bool subscription = 16;
+  // The schemas are checked-in overrides, as the first instance declared them. Informational.
+  bool schema_override = 17;
+  // SHA-256, lowercase hex, of the canonical payload schema.
+  string payload_hash = 18;
+  // SHA-256, lowercase hex, of the canonical response schema.
+  string response_hash = 19;
 }
 
-// Request for the whole live catalogue. Carries no parameters.
-message ListCatalogRequest {}
+// Request for the whole live catalogue.
+message ListCatalogRequest {
+  // Also list the live event contracts (ListCatalogResponse.events).
+  bool include_events = 1;
+}
 
-// Every live command and query contract; empty when the catalogue is switched off. List and Get
-// carry commands and queries only; Watch also streams the live event contracts.
+// Every live command and query contract, and with include_events every live event contract;
+// empty when the catalogue is switched off. Get carries commands and queries, GetEvent event
+// contracts; Watch streams both.
 message ListCatalogResponse {
   // Every live contract, sorted by type name, then payload version, then response version.
   repeated CatalogEntry entries = 1;
+  // Only with ListCatalogRequest.include_events: every live event contract, sorted by type name,
+  // then payload version. An event type and a command or query type of the same name are listed
+  // apart, never merged.
+  repeated EventCatalogEntry events = 2;
 }
 
 // Request for one live contract, matched by type and versions.
@@ -968,6 +999,14 @@ message GetCatalogRequest {
   uint32 payload_version = 2;
   // The response version to match; 0 (unset) reads as 1.
   uint32 response_version = 3;
+}
+
+// Request for one live event contract, matched by type and version.
+message GetEventCatalogRequest {
+  // Fully qualified event type name.
+  string type = 1;
+  // The payload version to match; 0 (unset) reads as 1.
+  uint32 payload_version = 2;
 }
 
 // Request for the live catalogue and its changes. Carries no parameters.
@@ -1011,6 +1050,10 @@ message EventCatalogEntry {
   int64 retire_at_ms = 8;
   // As CatalogEntry.last_check.
   CompatibilityCheck last_check = 9;
+  // The schema is a checked-in override, as the first consumer declared it. Informational.
+  bool schema_override = 10;
+  // SHA-256, lowercase hex, of the canonical payload schema.
+  string payload_hash = 11;
 }
 
 enum ContractLifecycle {

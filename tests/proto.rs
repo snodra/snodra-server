@@ -1,12 +1,13 @@
 //! Protocol contract messages: a `Register` round-trips its message and event contracts, and a
-//! `CatalogEntry` carries both schema documents, both versions, its usage and lifecycle, and a
-//! `ServerMessage` carries a `Notice`.
+//! `CatalogEntry` carries both schema documents, both versions, its usage, lifecycle, flags and
+//! hashes, and a `ServerMessage` carries a `Notice`.
 
 use prost::Message;
 use snodra_server::proto::{
     CatalogEntry, CompatibilityCheck, CompatibilityVerdict, ContractKind, ContractLifecycle,
-    EventCatalogEntry, EventContract, MessageContract, Notice, NoticeKind, Register, ServerMessage,
-    server_message,
+    ContractVersions, EventCatalogEntry, EventContract, GetEventCatalogRequest, ListCatalogRequest,
+    ListCatalogResponse, MessageContract, Notice, NoticeKind, Register, ServerMessage,
+    TypeOwnership, server_message,
 };
 
 fn schema(title: &str) -> Vec<u8> {
@@ -70,6 +71,11 @@ fn catalog_entry_carries_schemas_and_versions() {
             reasons: vec!["payload: /properties/id was removed".into()],
             checked_at_ms: 1_800_000_000_000,
         }),
+        shared: true,
+        subscription: true,
+        schema_override: true,
+        payload_hash: "a".repeat(64),
+        response_hash: "b".repeat(64),
     };
 
     let encoded = entry.encode_to_vec();
@@ -134,5 +140,120 @@ fn the_last_check_has_its_field_numbers_and_verdicts() {
     assert_eq!(
         CompatibilityVerdict::CannotProve.as_str_name(),
         "COMPATIBILITY_VERDICT_CANNOT_PROVE"
+    );
+}
+
+/// The first byte of `message` encoded: the key of its only set field.
+fn key(message: impl Message) -> u8 {
+    message.encode_to_vec()[0]
+}
+
+#[test]
+fn the_discovery_fields_have_their_numbers() {
+    // Varint fields: number << 3; length-delimited: number << 3 | 2.
+    let varint = |n: u8| n << 3;
+    let bytes = |n: u8| n << 3 | 2;
+    let entry = CatalogEntry::default;
+    assert_eq!(
+        key(CatalogEntry {
+            shared: true,
+            ..entry()
+        }),
+        varint(15)
+    );
+    assert_eq!(
+        key(CatalogEntry {
+            subscription: true,
+            ..entry()
+        }),
+        varint(16)
+    );
+    assert_eq!(
+        key(CatalogEntry {
+            schema_override: true,
+            ..entry()
+        }),
+        varint(17)
+    );
+    assert_eq!(
+        key(CatalogEntry {
+            payload_hash: "h".into(),
+            ..entry()
+        }),
+        bytes(18)
+    );
+    assert_eq!(
+        key(CatalogEntry {
+            response_hash: "h".into(),
+            ..entry()
+        }),
+        bytes(19)
+    );
+    let event = EventCatalogEntry::default;
+    assert_eq!(
+        key(EventCatalogEntry {
+            schema_override: true,
+            ..event()
+        }),
+        varint(10)
+    );
+    assert_eq!(
+        key(EventCatalogEntry {
+            payload_hash: "h".into(),
+            ..event()
+        }),
+        bytes(11)
+    );
+    assert_eq!(
+        key(ListCatalogRequest {
+            include_events: true
+        }),
+        varint(1)
+    );
+    let events = ListCatalogResponse {
+        events: vec![EventCatalogEntry::default()],
+        ..ListCatalogResponse::default()
+    };
+    assert_eq!(key(events), bytes(2));
+    assert_eq!(
+        key(GetEventCatalogRequest {
+            r#type: "t".into(),
+            payload_version: 0
+        }),
+        bytes(1)
+    );
+    assert_eq!(
+        key(GetEventCatalogRequest {
+            r#type: String::new(),
+            payload_version: 2
+        }),
+        varint(2)
+    );
+    let contracts = TypeOwnership {
+        contracts: vec![ContractVersions::default()],
+        ..TypeOwnership::default()
+    };
+    assert_eq!(key(contracts), bytes(9));
+    let v = ContractVersions::default;
+    assert_eq!(
+        key(ContractVersions {
+            payload_version: 1,
+            ..v()
+        }),
+        varint(1)
+    );
+    assert_eq!(
+        key(ContractVersions {
+            response_version: 1,
+            ..v()
+        }),
+        varint(2)
+    );
+    assert_eq!(
+        key(ContractVersions {
+            live_instances: 1,
+            ..v()
+        }),
+        varint(3)
     );
 }

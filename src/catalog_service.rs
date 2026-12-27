@@ -1,6 +1,7 @@
 //! The `snodra.hub.v1.Catalog` gRPC service: a read-only view of the live command and query
 //! contracts, served beside `Hub` on the same port. It reads the registry, the one live store,
-//! so what it lists is what the dashboard shows. `Watch` streams the live catalogue, events
+//! so what it lists is what the dashboard shows, flags and hashes included. `List` lists the event
+//! contracts too when asked, `GetEvent` reads one, and `Watch` streams the live catalogue, events
 //! included, then every change the registry publishes. Never a message payload; schemas are
 //! returned to the caller but never logged.
 
@@ -15,14 +16,16 @@ use tonic::{Request, Response, Status};
 use tracing::debug;
 
 use crate::auth::{Authorizer, bearer};
-use crate::catalog::{CatalogChangeEvent, Contract, ContractKey, EventEntry, Subject, unix_ms};
+use crate::catalog::{
+    CatalogChangeEvent, Contract, ContractKey, EventEntry, EventKey, Subject, schema_hash, unix_ms,
+};
 use crate::catalog_addon::{CatalogAddon, SubjectKey};
 use crate::mtls::PeerCertificate;
 use crate::proto::catalog_server::Catalog;
 use crate::proto::{
     CatalogChange, CatalogChangeOp, CatalogEntry, ContractLifecycle, EventCatalogEntry,
-    GetCatalogRequest, ListCatalogRequest, ListCatalogResponse, WatchCatalogRequest,
-    catalog_change,
+    GetCatalogRequest, GetEventCatalogRequest, ListCatalogRequest, ListCatalogResponse,
+    WatchCatalogRequest, catalog_change,
 };
 use crate::registry::Registry;
 
@@ -81,10 +84,17 @@ fn lifecycle_of(
     }
 }
 
+/// The entry of `contract`. The registry hands out snapshots without hashes; they are computed
+/// here, outside its lock, the same digests the JSON API shows.
 fn entry(addon: &CatalogAddon, contract: Contract) -> CatalogEntry {
     let (lifecycle, deprecation_message, retire_at_ms, last_check) =
         lifecycle_of(addon, SubjectKey::Contract(contract.key.clone()));
     CatalogEntry {
+        payload_hash: schema_hash(&contract.payload_schema),
+        response_hash: schema_hash(&contract.response_schema),
+        shared: contract.shared,
+        subscription: contract.subscription,
+        schema_override: contract.schema_override,
         r#type: contract.key.type_name,
         kind: contract.kind as i32,
         payload_version: contract.key.payload_version,
@@ -106,6 +116,8 @@ fn event_entry(addon: &CatalogAddon, event: EventEntry) -> EventCatalogEntry {
     let (lifecycle, deprecation_message, retire_at_ms, last_check) =
         lifecycle_of(addon, SubjectKey::Event(event.key.clone()));
     EventCatalogEntry {
+        payload_hash: schema_hash(&event.payload_schema),
+        schema_override: event.schema_override,
         r#type: event.key.type_name,
         payload_version: event.key.payload_version,
         payload_schema: event.payload_schema.as_bytes().to_vec(),
@@ -202,16 +214,30 @@ impl Catalog for CatalogService {
     ) -> Result<Response<ListCatalogResponse>, Status> {
         self.authorize(&request).await?;
         if !self.enabled {
-            return Ok(Response::new(ListCatalogResponse { entries: vec![] }));
+            return Ok(Response::new(ListCatalogResponse::default()));
         }
+        let include_events = request.into_inner().include_events;
         let entries: Vec<CatalogEntry> = self
             .registry
             .catalog_unhashed()
             .into_iter()
             .map(|c| entry(&self.addon, c))
             .collect();
-        debug!(entries = entries.len(), "catalog listed");
-        Ok(Response::new(ListCatalogResponse { entries }))
+        let events: Vec<EventCatalogEntry> = if include_events {
+            self.registry
+                .events_unhashed()
+                .into_iter()
+                .map(|e| event_entry(&self.addon, e))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        debug!(
+            entries = entries.len(),
+            events = events.len(),
+            "catalog listed"
+        );
+        Ok(Response::new(ListCatalogResponse { entries, events }))
     }
 
     async fn get(
@@ -234,6 +260,31 @@ impl Catalog for CatalogService {
         match self.registry.contract(&key) {
             Some(contract) => Ok(Response::new(entry(&self.addon, contract))),
             None => Err(Status::not_found(format!("no live contract {key}"))),
+        }
+    }
+
+    async fn get_event(
+        &self,
+        request: Request<GetEventCatalogRequest>,
+    ) -> Result<Response<EventCatalogEntry>, Status> {
+        self.authorize(&request).await?;
+        if !self.enabled {
+            return Err(Status::not_found("the catalogue is off on this hub"));
+        }
+        let wanted = request.into_inner();
+        if wanted.r#type.is_empty() {
+            return Err(Status::invalid_argument("type must not be empty"));
+        }
+        let key = EventKey {
+            type_name: wanted.r#type,
+            payload_version: wanted.payload_version.max(1),
+        };
+        match self.registry.event(&key) {
+            Some(event) => Ok(Response::new(event_entry(&self.addon, event))),
+            None => Err(Status::not_found(format!(
+                "no live event contract {} (payload {})",
+                key.type_name, key.payload_version
+            ))),
         }
     }
 }

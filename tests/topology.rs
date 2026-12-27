@@ -240,3 +240,56 @@ async fn topology_reflects_eviction() {
     assert_eq!(t.totals.unwrap().instances, 0);
     assert_eq!(t.heartbeat_timeout_ms, 1000);
 }
+
+/// Registers one instance of `svc-a` handling `a.Do` at `versions`, or with no contract at all.
+async fn serve_do(addr: SocketAddr, versions: Option<(u32, u32)>) -> FakeClient {
+    let mut c = FakeClient::connect(addr).await;
+    let mut reg = c.register_message("svc-a", &["a.Do"], &[]);
+    match versions {
+        Some((payload, response)) => {
+            reg.contracts[0].payload_version = payload;
+            reg.contracts[0].response_version = response;
+        }
+        None => reg.contracts.clear(),
+    }
+    c.send_raw_register(reg).await;
+    c.expect_ack().await;
+    c
+}
+
+#[tokio::test]
+async fn topology_lists_contract_versions_per_type() {
+    let addr = start_hub(config()).await;
+    let _v1a = serve_do(addr, Some((1, 1))).await;
+    let _v1b = serve_do(addr, Some((1, 1))).await;
+    let _v2 = serve_do(addr, Some((2, 1))).await;
+
+    let t = topology_until(addr, |t| {
+        t.types.first().is_some_and(|x| x.live_instances == 3)
+    })
+    .await;
+    assert_eq!(t.types.len(), 1);
+    let versions: Vec<_> = t.types[0]
+        .contracts
+        .iter()
+        .map(|c| (c.payload_version, c.response_version, c.live_instances))
+        .collect();
+    assert_eq!(versions, [(1, 1, 2), (2, 1, 1)]);
+}
+
+#[tokio::test]
+async fn topology_lists_no_contract_versions_with_the_catalogue_off() {
+    let addr = start_hub(Config {
+        catalog: false,
+        ..config()
+    })
+    .await;
+    let _v1 = serve_do(addr, Some((1, 1))).await;
+    let _v2 = serve_do(addr, None).await;
+
+    let t = topology_until(addr, |t| {
+        t.types.first().is_some_and(|x| x.live_instances == 2)
+    })
+    .await;
+    assert!(t.types[0].contracts.is_empty(), "{:?}", t.types[0]);
+}

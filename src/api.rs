@@ -1043,6 +1043,7 @@ mod tests {
             orphaned_for_ms: if live == 0 { 1500 } else { 0 },
             shared: false,
             owner_services: vec![owner.into()],
+            contracts: vec![],
         }
     }
 

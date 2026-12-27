@@ -401,6 +401,8 @@ mod tests {
             response_schema: response.into(),
             payload_hash: schema_hash(payload),
             response_hash: schema_hash(response),
+            shared: false,
+            subscription: false,
             schema_override: kind == ContractKind::Query,
             services: set(services),
             instances: set(&["i-2", "i-1"]),

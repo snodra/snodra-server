@@ -71,6 +71,10 @@ pub struct Contract {
     pub response_schema: Arc<str>,
     pub payload_hash: String,
     pub response_hash: String,
+    /// Registered through `Register.shared_query_types`: many services may own it.
+    pub shared: bool,
+    /// Registered through `Register.subscription_query_types`.
+    pub subscription: bool,
     /// The schemas are checked-in overrides, as the first instance declared them. Informational.
     pub schema_override: bool,
     pub services: BTreeSet<String>,
@@ -94,6 +98,8 @@ impl Contract {
             response_schema,
             payload_hash,
             response_hash,
+            shared,
+            subscription,
             schema_override,
             services,
             instances,
@@ -106,6 +112,8 @@ impl Contract {
             && *response_schema == other.response_schema
             && *payload_hash == other.payload_hash
             && *response_hash == other.response_hash
+            && *shared == other.shared
+            && *subscription == other.subscription
             && *schema_override == other.schema_override
             && *services == other.services
             && *instances == other.instances

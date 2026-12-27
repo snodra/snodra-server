@@ -488,6 +488,17 @@ pub struct TypeInfo {
     pub live_instances: u32,
     /// `Some(age)` while no live instance lists the type (until `sweep` drops it).
     pub orphaned_for: Option<Duration>,
+    /// The live contracts of the type, sorted by versions; empty with the catalogue off.
+    pub contracts: Vec<ContractVersions>,
+}
+
+/// One live contract of a type, versions only: what the topology names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContractVersions {
+    pub payload_version: u32,
+    pub response_version: u32,
+    /// Instances serving the contract.
+    pub live_instances: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1611,6 +1622,18 @@ impl Registry {
                 )
             })
             .collect();
+        // The contract map is sorted by type, then versions: one pass groups it by type.
+        let mut contracts: HashMap<&str, Vec<ContractVersions>> = HashMap::new();
+        for (key, c) in &inner.contracts {
+            contracts
+                .entry(key.type_name.as_str())
+                .or_default()
+                .push(ContractVersions {
+                    payload_version: key.payload_version,
+                    response_version: key.response_version,
+                    live_instances: c.instances.len() as u32,
+                });
+        }
         let mut types: Vec<TypeInfo> = inner
             .types
             .iter()
@@ -1623,6 +1646,7 @@ impl Registry {
                 orphaned_for: o
                     .orphaned_since()
                     .map(|at| now.saturating_duration_since(at)),
+                contracts: contracts.remove(name.as_str()).unwrap_or_default(),
             })
             .collect();
         drop(inner);
@@ -1675,8 +1699,8 @@ impl Registry {
             .collect()
     }
 
-    /// [`Registry::catalog`] without the schema hashes (empty strings), for readers that never
-    /// send them, such as the gRPC `Catalog` service.
+    /// [`Registry::catalog`] without the schema hashes (empty strings), for readers that hash
+    /// outside the lock themselves, such as the gRPC `Catalog` service.
     pub fn catalog_unhashed(&self) -> Vec<Contract> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -1891,6 +1915,23 @@ impl Registry {
         with_event_hashes(events)
     }
 
+    /// Every live event contract, sorted by type, then payload version, without the schema hashes
+    /// (empty strings): for readers that hash outside, such as the gRPC `Catalog` service.
+    pub fn events_unhashed(&self) -> Vec<EventEntry> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .events
+            .iter()
+            .map(|(key, e)| event_snapshot(key, e))
+            .collect()
+    }
+
+    /// The live event contract with exactly this key, without the schema hash (an empty string).
+    pub fn event(&self, key: &EventKey) -> Option<EventEntry> {
+        let inner = self.inner.lock().unwrap();
+        inner.events.get(key).map(|e| event_snapshot(key, e))
+    }
+
     /// The live event contracts of `type_name`, sorted by version: a range over the sorted map.
     pub fn events_of(&self, type_name: &str) -> Vec<EventEntry> {
         let lowest = EventKey {
@@ -1932,6 +1973,8 @@ fn snapshot_of(key: &ContractKey, c: &ContractEntry) -> Contract {
         response_schema: Arc::clone(&c.response_schema),
         payload_hash: String::new(),
         response_hash: String::new(),
+        shared: c.shared,
+        subscription: c.subscription,
         schema_override: c.schema_override,
         services: c.instances.values().cloned().collect(),
         instances: c.instances.keys().cloned().collect(),

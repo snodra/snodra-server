@@ -137,6 +137,18 @@ pub struct TypeOwnership {
     pub shared: bool,
     /// Every owning service, sorted (one for an exclusive type).
     pub owner_services: Vec<String>,
+    /// The live contracts of the type, versions only, sorted; empty with the catalogue off.
+    #[serde(default)]
+    pub contracts: Vec<ContractVersions>,
+}
+
+/// One live contract of a type: its versions and the instances serving it.
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractVersions {
+    pub payload_version: u32,
+    pub response_version: u32,
+    pub live_instances: u32,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -248,6 +260,9 @@ pub fn snapshot(
         })
         .collect();
 
+    // With the catalogue off the registry keeps an implicit contract per type for routing; the
+    // topology names none.
+    let catalog = router.catalog_enabled();
     let types: Vec<TypeOwnership> = reg
         .types
         .iter()
@@ -262,6 +277,16 @@ pub fn snapshot(
             orphaned_for_ms: t.orphaned_for.map_or(0, ms),
             shared: t.shared,
             owner_services: t.owner_services.clone(),
+            contracts: t
+                .contracts
+                .iter()
+                .filter(|_| catalog)
+                .map(|c| ContractVersions {
+                    payload_version: c.payload_version,
+                    response_version: c.response_version,
+                    live_instances: c.live_instances,
+                })
+                .collect(),
         })
         .collect();
 
@@ -343,6 +368,15 @@ impl Topology {
                     orphaned_for_ms: t.orphaned_for_ms,
                     shared: t.shared,
                     owner_services: t.owner_services.clone(),
+                    contracts: t
+                        .contracts
+                        .iter()
+                        .map(|c| proto::ContractVersions {
+                            payload_version: c.payload_version,
+                            response_version: c.response_version,
+                            live_instances: c.live_instances,
+                        })
+                        .collect(),
                 })
                 .collect(),
             totals: Some(proto::TopologyTotals {
@@ -420,6 +454,15 @@ impl Topology {
                     orphaned_for_ms: t.orphaned_for_ms,
                     shared: t.shared,
                     owner_services: t.owner_services.clone(),
+                    contracts: t
+                        .contracts
+                        .iter()
+                        .map(|c| ContractVersions {
+                            payload_version: c.payload_version,
+                            response_version: c.response_version,
+                            live_instances: c.live_instances,
+                        })
+                        .collect(),
                 })
                 .collect(),
             totals: Totals {

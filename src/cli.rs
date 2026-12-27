@@ -810,6 +810,7 @@ mod tests {
                     orphaned_for_ms: 0,
                     shared: false,
                     owner_services: vec!["billing".into()],
+                    contracts: vec![],
                 },
                 TypeOwnership {
                     type_name: "Archive".into(),
@@ -819,6 +820,7 @@ mod tests {
                     orphaned_for_ms: 125_000,
                     shared: false,
                     owner_services: vec!["archive".into()],
+                    contracts: vec![],
                 },
             ],
             totals: Totals {

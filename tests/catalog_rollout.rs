@@ -192,7 +192,7 @@ async fn two_versions_of_one_type_route_exactly_and_the_last_instance_strips_its
     );
     let mut catalog = catalog_client(grpc).await;
     let listed = catalog
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -205,7 +205,7 @@ async fn two_versions_of_one_type_route_exactly_and_the_last_instance_strips_its
     drop(v1);
     wait_for("the (1,1) contract is still listed", async || {
         catalog
-            .list(ListCatalogRequest {})
+            .list(ListCatalogRequest::default())
             .await
             .unwrap()
             .into_inner()
@@ -243,7 +243,7 @@ async fn two_versions_of_one_type_route_exactly_and_the_last_instance_strips_its
     assert_eq!(received(&mut again).await, "r-new");
     answer(&again, &mut sender, "r-new").await;
     let listed = catalog
-        .list(ListCatalogRequest {})
+        .list(ListCatalogRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -435,7 +435,7 @@ async fn with_the_catalogue_off_contracts_and_version_headers_are_ignored() {
     let mut catalog = catalog_client(grpc).await;
     assert!(
         catalog
-            .list(ListCatalogRequest {})
+            .list(ListCatalogRequest::default())
             .await
             .unwrap()
             .into_inner()
