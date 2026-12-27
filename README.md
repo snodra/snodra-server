@@ -80,6 +80,11 @@ releases nothing. CI then commits `release: X.Y.Z` (the version in `Cargo.toml`,
 README), tags `vX.Y.Z` and publishes the image, the GitHub release and the binaries. Pull before you
 push: `main` then carries that commit.
 
+- The macOS archives are best-effort: GitHub's macOS runners are often unavailable, so a macOS build that
+  fails, runs past 45 minutes or gets no runner holds nothing back. The image and the GitHub release go out
+  with the Linux and Windows archives, the release notes list the platforms attached and the run shows a
+  warning. Once macOS runners are free, run the `release` workflow by hand with the tag: it builds only
+  the archives the release lacks, attaches them, and pushes the same image again.
 - Below 1.0.0 any `type!:` subject and any line starting `BREAKING CHANGE:` in a message count as a
   minor, never a major: 1.0.0 is declared by hand.
 - A revert (`Revert "feat: ..."`, `revert:`) is not a release reason: the reverted change stays in the
