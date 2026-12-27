@@ -5,7 +5,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use common::{FakeClient, start_hub};
+use common::{FakeClient, http_get, start_hub, start_hub_with_http};
 use snodra_server::config::Config;
 use snodra_server::proto::hub_client::HubClient;
 use snodra_server::proto::{
@@ -259,7 +259,12 @@ async fn serve_do(addr: SocketAddr, versions: Option<(u32, u32)>) -> FakeClient 
 
 #[tokio::test]
 async fn topology_lists_contract_versions_per_type() {
-    let addr = start_hub(config()).await;
+    let (addr, http) = start_hub_with_http(Config {
+        http_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        ..config()
+    })
+    .await;
+    let http = http.expect("http listener");
     let _v1a = serve_do(addr, Some((1, 1))).await;
     let _v1b = serve_do(addr, Some((1, 1))).await;
     let _v2 = serve_do(addr, Some((2, 1))).await;
@@ -275,6 +280,19 @@ async fn topology_lists_contract_versions_per_type() {
         .map(|c| (c.payload_version, c.response_version, c.live_instances))
         .collect();
     assert_eq!(versions, [(1, 1, 2), (2, 1, 1)]);
+
+    // The dashboard's JSON carries the same versions, in camelCase.
+    let (status, body) = http_get(http, "/api/v1/topology").await;
+    assert_eq!(status, 200, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        json["types"][0]["contracts"],
+        serde_json::json!([
+            {"payloadVersion": 1, "responseVersion": 1, "liveInstances": 2},
+            {"payloadVersion": 2, "responseVersion": 1, "liveInstances": 1},
+        ]),
+        "{body}"
+    );
 }
 
 #[tokio::test]
